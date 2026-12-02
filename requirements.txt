@@ -20,4 +20,4 @@ spacy>=3.8.0
 pytest>=8.0.0
 itsdangerous>=2.2.0
 cryptography>=42.0.0
-langchain-text-splitters>=26.3
+langchain-text-splitters>=0.3.8
