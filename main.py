@@ -18,11 +18,17 @@ app.add_middleware(
 
 
 @app.get("/")
-def home():
+async def home():
     return {
         "status": "success",
-        "message": "Backend is running successfully on Railway"
+        "message": "Backend is running successfully!",
+        "platform": "Railway"
     }
+
+
+@app.get("/health")
+async def health():
+    return {"status": "healthy"}
 
 
 # 1. Knowledge Base
