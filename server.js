@@ -35,7 +35,43 @@ jobAggregator.startDailyScheduler();
 let analyzerProcess;
 let jobsProcess;
 
+function freePortIfInUse(port) {
+    if (process.platform === "win32") {
+        try {
+            const { execSync } = require("child_process");
+            const output = execSync(`netstat -ano -p tcp | findstr :${port}`, { encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] });
+            const lines = output.trim().split("\n");
+            for (const line of lines) {
+                if (line.includes("LISTENING")) {
+                    const parts = line.trim().split(/\s+/);
+                    const pid = parts[parts.length - 1];
+                    if (pid && Number(pid) > 0 && Number(pid) !== process.pid) {
+                        try {
+                            execSync(`taskkill /pid ${pid} /T /F`, { stdio: "ignore" });
+                        } catch (_) {}
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+}
+
+function killSubProcess(proc) {
+    if (!proc || proc.killed) return;
+    try {
+        if (process.platform === "win32" && proc.pid) {
+            const { execSync } = require("child_process");
+            execSync(`taskkill /pid ${proc.pid} /T /F`, { stdio: "ignore" });
+        } else {
+            proc.kill("SIGTERM");
+        }
+    } catch (_) {
+        try { proc.kill("SIGKILL"); } catch (_) {}
+    }
+}
+
 function startAnalyzerBackend() {
+    freePortIfInUse(5503);
     const pythonCommand = process.env.PYTHON_COMMAND || (process.platform === "win32" ? "python" : "python3");
     analyzerProcess = spawn(pythonCommand, [path.join(__dirname, "app1.py")], {
         cwd: __dirname,
@@ -58,10 +94,11 @@ const jobsHost = process.env.JOBS_BACKEND_HOST || "127.0.0.1";
 const jobsBackendPort = process.env.JOBS_BACKEND_PORT || "5501";
 
 function startJobsBackend() {
+    freePortIfInUse(jobsBackendPort);
     const pythonCommand = process.env.PYTHON_COMMAND || (process.platform === "win32" ? "python" : "python3");
-    jobsProcess = spawn(pythonCommand, ["-m", "uvicorn", "backendreal:app", "--host", jobsHost, "--port", "5501"], {
+    jobsProcess = spawn(pythonCommand, ["-m", "uvicorn", "backendreal:app", "--host", jobsHost, "--port", String(jobsBackendPort)], {
         cwd: __dirname,
-        env: { ...process.env, PORT: "5501" },
+        env: { ...process.env, PORT: String(jobsBackendPort) },
         stdio: "inherit",
         windowsHide: true
     });
@@ -2339,6 +2376,7 @@ app.post("/submit-registration", upload.single("resumeFile"), (req, res) => {
 if (require.main === module) {
     const PORT = Number(process.env.PORT || 8800);
     const HOST = process.env.HOST || "0.0.0.0";
+    freePortIfInUse(PORT);
     const server = app.listen(PORT, HOST, () => {
         console.log("Server Running");
         console.log(`Local: http://localhost:${PORT}/register.html`);
@@ -2365,12 +2403,17 @@ if (require.main === module) {
     });
 
     function stopAnalyzerBackend() {
-        if (analyzerProcess && !analyzerProcess.killed) analyzerProcess.kill();
+        killSubProcess(analyzerProcess);
     }
 
     function stopJobsBackend() {
-        if (jobsProcess && !jobsProcess.killed) jobsProcess.kill();
+        killSubProcess(jobsProcess);
     }
+
+    process.on("exit", () => {
+        stopAnalyzerBackend();
+        stopJobsBackend();
+    });
 
     process.on("SIGINT", () => {
         stopAnalyzerBackend();

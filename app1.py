@@ -2064,6 +2064,6 @@ if __name__ == "__main__":
         "app1:app",
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "5503")),
-        root_path="/",
+        root_path="",
         reload=False
     )
