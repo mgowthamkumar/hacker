@@ -1,12 +1,114 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
+const JSZip = require("jszip");
 const { parseResumeContextAwareFallback } = require("./context-resume-fallback.js");
 const { computeSafeProfileMerge } = require("./resume-autofill-review.js");
+const { extractDocumentTextInNode } = require("./node-layout-extractor.js");
+
+function buildCompressedTwoColumnPdfBuffer() {
+    const commands = [
+        "BT",
+        "/F1 14 Tf 40 750 Td (GOWTHAM KUMAR M) Tj",
+        "ET",
+        "BT",
+        "/F1 11 Tf 40 725 Td (CONTACT) Tj",
+        "0 -16 Td (Tiruppur, Tamil Nadu) Tj",
+        "0 -16 Td (+91 9876543210) Tj",
+        "0 -16 Td (gowtham.kumar@gmail.com) Tj",
+        "0 -16 Td (github.com/mgowthamkumar) Tj",
+        "0 -22 Td (TECHNICAL SKILLS) Tj",
+        "0 -16 Td (Python, FastAPI, React, Docker, SQL) Tj",
+        "0 -22 Td (LANGUAGES) Tj",
+        "0 -16 Td (English, Tamil) Tj",
+        "ET",
+        "BT",
+        "/F1 11 Tf 320 750 Td (PROFILE) Tj",
+        "0 -16 Td (AI Software Engineer building RAG apps.) Tj",
+        "0 -22 Td (EDUCATION) Tj",
+        "0 -16 Td (B.Tech CSE, PSG Tech, 2025) Tj",
+        "0 -22 Td (PROJECTS) Tj",
+        "0 -16 Td (AutoHire AI built with FastAPI and React) Tj",
+        "0 -22 Td (CERTIFICATIONS) Tj",
+        "0 -16 Td (AWS Certified Cloud Practitioner) Tj",
+        "ET"
+    ].join("\n");
+
+    const compressed = zlib.deflateSync(Buffer.from(commands, "latin1"));
+    const objects = [
+        Buffer.from("1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n", "latin1"),
+        Buffer.from("2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n", "latin1"),
+        Buffer.from("3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n", "latin1"),
+        Buffer.concat([
+            Buffer.from(`4 0 obj<< /Length ${compressed.length} /Filter /FlateDecode >>stream\n`, "latin1"),
+            compressed,
+            Buffer.from("\nendstream\nendobj\n", "latin1")
+        ]),
+        Buffer.from("5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n", "latin1")
+    ];
+
+    const header = Buffer.from("%PDF-1.4\n", "latin1");
+    const offsets = [0];
+    let cursor = header.length;
+    for (const obj of objects) {
+        offsets.push(cursor);
+        cursor += obj.length;
+    }
+
+    const xrefLines = [`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`];
+    for (let i = 1; i < offsets.length; i += 1) {
+        xrefLines.push(`${String(offsets[i]).padStart(10, "0")} 00000 n \n`);
+    }
+    const trailer = `trailer<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${cursor}\n%%EOF\n`;
+
+    return Buffer.concat([header, ...objects, Buffer.from(xrefLines.join("") + trailer, "latin1")]);
+}
+
+async function buildSyntheticDocxBuffer() {
+    const zip = new JSZip();
+    zip.file(
+        "word/header1.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:p><w:r><w:t>Ananya Sharma</w:t></w:r></w:p>
+          <w:p><w:r><w:t>Bengaluru, Karnataka | +91 9880011223 | ananya.sharma@gmail.com</w:t></w:r></w:p>
+        </w:hdr>`
+    );
+    zip.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:p><w:r><w:t>PROFESSIONAL SUMMARY</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Full-stack Machine Learning developer.</w:t></w:r></w:p>
+            <w:p><w:r><w:t>EDUCATION</w:t></w:r></w:p>
+            <w:tbl><w:tr>
+              <w:tc><w:p><w:r><w:t>B.Tech Information Technology</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>NITK Surathkal</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>2025</w:t></w:r></w:p></w:tc>
+            </w:tr></w:tbl>
+            <w:p><w:r><w:t>TECHNICAL SKILLS</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Python, FastAPI, PostgreSQL, Docker</w:t></w:r></w:p>
+            <w:p><w:r><w:t>PROJECTS</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Smart Resume Screener using NLP and React</w:t></w:r></w:p>
+          </w:body>
+        </w:document>`
+    );
+    zip.file(
+        "word/_rels/document.xml.rels",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://github.com/ananyasharma" TargetMode="External"/>
+        </Relationships>`
+    );
+    return zip.generateAsync({ type: "nodebuffer" });
+}
 
 test("JS fallback: blocks cover letter starting with Dear Hiring Manager", () => {
     const cl = `Dear Hiring Manager,
@@ -312,6 +414,137 @@ test("Express integration: /api/resume/parse-autofill and non-destructive /api/p
             fs.writeFileSync(usersPath, originalUsersRaw, "utf8");
         } else if (!hadUsersFile && fs.existsSync(usersPath)) {
             fs.unlinkSync(usersPath);
+        }
+    }
+});
+
+test("Node layout extractor: separates compressed two-column PDF & parses DOCX XML cleanly", async () => {
+    const twoColPdfBuf = buildCompressedTwoColumnPdfBuffer();
+    const extractedPdf = await extractDocumentTextInNode(twoColPdfBuf, "Gowtham_Kumar_Resume_Updated.pdf");
+    assert.equal(extractedPdf.columnCount, 2);
+    assert.equal(extractedPdf.method, "node-pdfjs-two-column");
+    assert.match(extractedPdf.text, /GOWTHAM KUMAR M/);
+    // Ensure left-column TECHNICAL SKILLS stays with Python rather than merging right-column PROFILE/PROJECTS
+    assert.doesNotMatch(extractedPdf.text, /GOWTHAM KUMAR M\s+PROFILE/);
+    assert.doesNotMatch(extractedPdf.text, /TECHNICAL SKILLS\s+PROJECTS/);
+
+    const docxBuf = await buildSyntheticDocxBuffer();
+    const extractedDocx = await extractDocumentTextInNode(docxBuf, "ananya_resume.docx");
+    assert.equal(extractedDocx.method, "node-jszip-docx");
+    assert.match(extractedDocx.text, /Ananya Sharma/);
+    assert.match(extractedDocx.text, /NITK Surathkal/);
+    assert.match(extractedDocx.text, /https:\/\/github\.com\/ananyasharma/);
+});
+
+test("Vercel serverless mode: parses compressed two-column PDF, DOCX, and persists profile in os.tmpdir()", async () => {
+    const app = require("./server.js");
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = "1";
+    const tmpUsersPath = path.join(os.tmpdir(), "autohire-users.json");
+    const usersPath = path.join(process.cwd(), "users.json");
+    const originalUsersRaw = fs.existsSync(usersPath) ? fs.readFileSync(usersPath, "utf8") : null;
+    if (fs.existsSync(tmpUsersPath)) {
+        fs.unlinkSync(tmpUsersPath);
+    }
+
+    const srv = await new Promise((resolve) => {
+        const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
+    });
+
+    try {
+        const { port } = srv.address();
+        const baseUrl = `http://127.0.0.1:${port}`;
+        const twoColPdfBuf = buildCompressedTwoColumnPdfBuffer();
+
+        // 1. Auto-fill parse on compressed two-column PDF in pure Node (VERCEL=1)
+        const fd1 = new FormData();
+        fd1.append("resumeFile", new Blob([twoColPdfBuf], { type: "application/pdf" }), "Gowtham_Kumar_Resume_Updated.pdf");
+        const parseRes = await fetch(`${baseUrl}/api/resume/parse-autofill`, { method: "POST", body: fd1 });
+        assert.equal(parseRes.status, 200);
+        const parsed = await parseRes.json();
+        assert.equal(parsed.document_type, "resume");
+        assert.equal(parsed.allow_autofill, true);
+        assert.equal(parsed.column_count, 2);
+        assert.equal(parsed.extraction_method, "node-pdfjs-two-column");
+        assert.equal(parsed.candidate.full_name.value, "Gowtham Kumar M");
+        assert.equal(parsed.candidate.email.value, "gowtham.kumar@gmail.com");
+        assert.equal(parsed.candidate.phone.value, "+91 9876543210");
+        assert.match(parsed.candidate.location.value || "", /Tiruppur/i);
+
+        // 2. RAG /api/analyzer on compressed two-column PDF in VERCEL=1
+        const fd2 = new FormData();
+        fd2.append("file", new Blob([twoColPdfBuf], { type: "application/pdf" }), "Gowtham_Kumar_Resume_Updated.pdf");
+        const analyzerRes = await fetch(`${baseUrl}/api/analyzer`, { method: "POST", body: fd2 });
+        assert.equal(analyzerRes.status, 200);
+        const analyzed = await analyzerRes.json();
+        assert.equal(analyzed.is_valid_resume, true);
+        assert.equal(analyzed.document_type, "resume");
+
+        // 3. Real workspace PDF regression check in pure Node VERCEL=1 mode (no Python!)
+        const existingPdfPath = path.join(process.cwd(), "uploads", "1786127295526-Gowtham_Kumar_Resume.pdf");
+        if (fs.existsSync(existingPdfPath)) {
+            const realBuf = fs.readFileSync(existingPdfPath);
+            const fdRealParse = new FormData();
+            fdRealParse.append("resumeFile", new Blob([realBuf], { type: "application/pdf" }), "Gowtham_Kumar_Resume_Updated.pdf");
+            const realParseRes = await fetch(`${baseUrl}/api/resume/parse-autofill`, { method: "POST", body: fdRealParse });
+            assert.equal(realParseRes.status, 200);
+            const realParsed = await realParseRes.json();
+            assert.equal(realParsed.document_type, "resume");
+            assert.equal(realParsed.allow_autofill, true);
+            assert.equal(realParsed.candidate.full_name.value, "Gowtham Kumar");
+
+            const fdRealAnalyze = new FormData();
+            fdRealAnalyze.append("file", new Blob([realBuf], { type: "application/pdf" }), "Gowtham_Kumar_Resume_Updated.pdf");
+            const realAnalyzeRes = await fetch(`${baseUrl}/api/analyzer`, { method: "POST", body: fdRealAnalyze });
+            assert.equal(realAnalyzeRes.status, 200);
+            const realAnalyzed = await realAnalyzeRes.json();
+            assert.equal(realAnalyzed.is_valid_resume, true);
+            assert.equal(realAnalyzed.document_type, "resume");
+        }
+
+        // 4. DOCX upload in VERCEL=1 mode
+        const docxBuf = await buildSyntheticDocxBuffer();
+        const fdDocx = new FormData();
+        fdDocx.append(
+            "resumeFile",
+            new Blob([docxBuf], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }),
+            "ananya_resume.docx"
+        );
+        const docxRes = await fetch(`${baseUrl}/api/resume/parse-autofill`, { method: "POST", body: fdDocx });
+        assert.equal(docxRes.status, 200);
+        const docxParsed = await docxRes.json();
+        assert.equal(docxParsed.document_type, "resume");
+        assert.equal(docxParsed.allow_autofill, true);
+        assert.equal(docxParsed.extraction_method, "node-jszip-docx");
+        assert.equal(docxParsed.candidate.full_name.value, "Ananya Sharma");
+        assert.equal(docxParsed.candidate.email.value, "ananya.sharma@gmail.com");
+
+        // 5. Writable users store goes to os.tmpdir() on Vercel without mutating repo users.json
+        const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                name: "Vercel Smoke User",
+                email: "vercel.smoke.test@example.com",
+                password: "StrongPassword123!"
+            })
+        });
+        assert.equal(regRes.status, 201);
+        assert.ok(fs.existsSync(tmpUsersPath));
+        const tmpUsers = JSON.parse(fs.readFileSync(tmpUsersPath, "utf8"));
+        assert.ok(tmpUsers.some(u => u.email === "vercel.smoke.test@example.com"));
+        if (originalUsersRaw !== null) {
+            assert.equal(fs.readFileSync(usersPath, "utf8"), originalUsersRaw);
+        }
+    } finally {
+        if (prevVercel === undefined) {
+            delete process.env.VERCEL;
+        } else {
+            process.env.VERCEL = prevVercel;
+        }
+        await new Promise((resolve) => srv.close(resolve));
+        if (fs.existsSync(tmpUsersPath)) {
+            fs.unlinkSync(tmpUsersPath);
         }
     }
 });

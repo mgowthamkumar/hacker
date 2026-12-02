@@ -795,89 +795,41 @@ class RagEngine {
     const words = rawText.match(/\b\w+\b/g) || [];
     const wordCount = words.length;
 
-    // 1. Audit Marksheets, Transcripts & 5 Required Resume Categories
-    const marksheetKeywords = [
-      "marksheet", "mark sheet", "grade sheet", "grade card", "statement of marks", "academic transcript",
-      "grade transcript", "semester mark", "sem 1", "sem 2", "sem 3", "sem 4", "sem 5", "sem 6", "sem 7", "sem 8",
-      "sem-1", "sem-2", "sem-3", "sem-4", "sem-5", "sem-6", "sem-7", "sem-8",
-      "semester 1", "semester 2", "semester 3", "semester 4", "semester 5", "semester 6", "semester 7", "semester 8",
-      "sgpa", "cgpa", "internal marks", "external marks", "subject code", "course code", "total marks",
-      "credits earned", "grade point", "controller of examinations", "provisional certificate",
-      "consolidated mark sheet", "examination report", "report card", "tabular mark list",
-      "result: pass", "result: fail", "end semester examination"
-    ];
-    const nonResumeKeywords = [
-      "timetable", "time table", "class schedule", "lecture schedule", "period 1", "period 2", "period 3",
-      "hall ticket", "admit card", "fee receipt", "tax invoice", "bill of supply", "syllabus copy",
-      "experiment no", "lab manual", "aim of the experiment"
-    ];
-
-    const marksheetHits = marksheetKeywords.filter(kw => textLower.includes(kw));
-    const nonResumeHits = nonResumeKeywords.filter(kw => textLower.includes(kw));
-
-    const experienceAnchors = ["projects", "project", "experience", "work experience", "internship", "internships", "work history", "employment", "key projects", "academic project", "mini project", "major project", "responsibilities", "practical experience"];
-    const hasExperienceVal = experienceAnchors.some(k => textLower.includes(k));
-
-    const isMarksheet = marksheetHits.length >= 2 || (marksheetHits.length >= 1 && !hasExperienceVal) || nonResumeHits.length >= 2;
-
-    const missingSections = [];
-    const hasEmailVal = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(rawText) || ["email:", "e-mail:", "mail id:", "email address:"].some(k => textLower.includes(k));
-    const digitsVal = (rawText.match(/\d/g) || []).length;
-    const hasPhonePatternVal = /\b(?:\+?\d{1,3}[-\s]?)?\(?\d{3,5}\)?[-\s]?\d{3,5}[-\s]?\d{3,5}\b/.test(rawText) && digitsVal >= 8;
-    const hasPhoneLabelVal = /\b(phone|mobile|cell|tel|contact\s*no|contact\s*number|phone\s*no|phone\s*number)\b/.test(textLower);
-    const hasPhoneVal = hasPhonePatternVal || hasPhoneLabelVal;
-    const personalHeadersVal = ["personal details", "personal information", "contact details", "contact info", "contact information", "personal profile", "candidate profile", "applicant details"];
-    const hasHeaderVal = personalHeadersVal.some(h => textLower.includes(h));
-    const hasLinksVal = ["linkedin.com", "github.com", "gitlab.com", "portfolio", "location:", "address:", "pincode:"].some(k => textLower.includes(k));
-    const hasNameLabelVal = /\b(full\s*name|candidate\s*name|applicant\s*name)\s*[:\-]/.test(textLower);
-
-    const hasPersonalVal = hasEmailVal || hasPhoneVal || hasHeaderVal || hasLinksVal || hasNameLabelVal;
-    if (!hasPersonalVal) {
-      missingSections.push("Personal Details & Contact Info (Name, Phone, Email, Location, LinkedIn/GitHub)");
-    }
-
-    const objectiveAnchors = ["objective", "target role", "target job role", "career objective", "profile summary", "professional summary", "summary", "career goal", "about me", "seeking role", "aspiring"];
-    if (!objectiveAnchors.some(k => textLower.includes(k))) {
-      missingSections.push("Career Objective / Profile Summary");
-    }
-
-    const educationAnchors = ["education", "degree", "course", "specialization", "college", "university", "academic", "b.tech", "btech", "m.tech", "mtech", "b.e", "be", "b.sc", "bsc", "m.sc", "msc", "bba", "mba", "b.com", "bcom", "bca", "mca", "cgpa", "percentage", "qualification"];
-    if (!educationAnchors.some(k => textLower.includes(k))) {
-      missingSections.push("Education (Degree, College, University)");
-    }
-
-    const skillsAnchors = ["skills", "technical skills", "programming", "web technologies", "database", "tools", "software", "python", "javascript", "java", "c++", "html", "css", "sql", "git", "aws", "operating system", "operating systems", "os", "linux", "c", "data structures"];
-    if (!skillsAnchors.some(k => textLower.includes(k))) {
-      missingSections.push("Technical / Core Skills");
-    }
-
-    if (!hasExperienceVal) {
-      missingSections.push("Work / Project Experience (Key Projects, Internships, Employment)");
-    }
-
-    const isValidResume = !isMarksheet && missingSections.length === 0;
-    const warningMessage = isMarksheet
-      ? `⚠️ Marksheet / Non-Resume Document Detected: The uploaded document appears to be an Academic Marksheet or Grade Sheet, not a complete Resume. Please upload a complete resume containing Work/Project Experience, Technical Skills, and Profile Summary.`
-      : (isValidResume ? null : `⚠️ Incomplete Resume Alert: Document is missing required section(s): ${missingSections.join(", ")}. Please upload a complete resume!`);
+    // 1. Multi-Signal Context-Aware Document Classification (fixes false OTHER/Marksheet alerts on CGPA or varied headings)
+    const { parseResumeContextAwareFallback } = require("./context-resume-fallback.js");
+    const ctxParsed = parseResumeContextAwareFallback(rawText, "uploaded_document.txt");
+    const isValidResume = Boolean(ctxParsed && ctxParsed.allow_autofill);
+    const isMarksheet = ctxParsed.document_type === "other" && /marksheet|transcript/i.test(ctxParsed.document_type_evidence || "");
+    const missingSections = !isValidResume
+      ? (Array.isArray(ctxParsed.classification_evidence) && ctxParsed.classification_evidence.length > 0
+          ? ctxParsed.classification_evidence
+          : [ctxParsed.document_type_evidence || "Document lacks recognizable resume or CV sections."])
+      : [];
+    const warningMessage = isValidResume
+      ? null
+      : (ctxParsed.warning_message || `⚠️ ${String(ctxParsed.document_type || "other").replace("_", " ").toUpperCase()} Detected: ${ctxParsed.document_type_evidence}`);
 
     if (!isValidResume) {
       return {
         is_valid_resume: false,
         is_complete_resume: false,
         is_marksheet: isMarksheet,
+        document_type: ctxParsed.document_type,
+        allow_autofill: false,
+        context_parsed: ctxParsed,
         warning_message: warningMessage,
         missing_sections: missingSections,
         predicted_domain: "Invalid Document / Non-Resume File",
         domain_icon: "⚠️",
-        domain_description: "The uploaded document could not be verified as a valid complete resume.",
+        domain_description: ctxParsed.document_type_evidence || "The uploaded document could not be verified as a valid resume or CV.",
         total_score: 0,
         grade: "F",
         hackathon_probability: 0,
         internship_probability: 0,
         hackathon_badge: "Invalid File",
         internship_badge: "Invalid File",
-        hackathon_status: "Upload a complete resume to evaluate hackathon selection odds.",
-        internship_status: "Upload a complete resume to evaluate internship qualification.",
+        hackathon_status: "Upload a valid resume or CV to evaluate hackathon selection odds.",
+        internship_status: "Upload a valid resume or CV to evaluate internship qualification.",
         feedback: [{ type: "fail", text: warningMessage }],
         study_roadmap: [],
         suggested_jobs: []

@@ -90,7 +90,7 @@
     if ("caches" in window) {
         caches.keys().then((keys) => {
             keys.forEach((key) => {
-                if (key !== 'autohire-pwa-v4') {
+                if (key !== 'autohire-pwa-v5') {
                     caches.delete(key);
                 }
             });

@@ -297,9 +297,11 @@ async function aggregateAllJobs() {
       cachedJobs = Array.from(deduplicatedMap.values());
       lastFetchTimestamp = Date.now();
 
-      // Save to disk
+      // Save to writable cache path (/tmp on Vercel serverless)
       try {
-        const cachePath = path.join(__dirname, "aggregated_opportunities.json");
+        const cachePath = process.env.VERCEL
+          ? path.join(require("os").tmpdir(), "aggregated_opportunities.json")
+          : path.join(__dirname, "aggregated_opportunities.json");
         fs.writeFileSync(cachePath, JSON.stringify(cachedJobs, null, 2));
       } catch (err) {}
     }

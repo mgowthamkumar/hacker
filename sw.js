@@ -1,5 +1,5 @@
 // AutoHire Service Worker: Offline Cache Engine & Web Push Notifications
-const CACHE_NAME = 'autohire-pwa-v4';
+const CACHE_NAME = 'autohire-pwa-v5';
 const STATIC_ASSETS = [
   '/',
   'index.html',
@@ -11,6 +11,8 @@ const STATIC_ASSETS = [
   'register.html',
   'getstarted.html',
   'api-config.js',
+  'context-resume-fallback.js',
+  'resume-autofill-review.js',
   'waitlist-system.js',
   'manifest.json',
   'icon-192.svg',

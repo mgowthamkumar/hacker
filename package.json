@@ -3,6 +3,9 @@
     "version": "1.0.0",
     "private": true,
     "main": "server.js",
+    "engines": {
+        "node": "24.x"
+    },
     "scripts": {
         "start": "node server.js",
         "server": "node server.js",
@@ -12,7 +15,9 @@
         "cors": "^2.8.5",
         "dotenv": "^17.4.2",
         "express": "^5.1.0",
+        "jszip": "^3.10.2",
         "multer": "^2.0.2",
-        "nodemailer": "^10.0.0"
+        "nodemailer": "^10.0.0",
+        "pdfjs-dist": "^6.5.438"
     }
 }

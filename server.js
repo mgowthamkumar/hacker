@@ -3,6 +3,7 @@ const express = require("express");
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
 const cors = require("cors");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
@@ -10,15 +11,34 @@ const nodemailer = require("nodemailer");
 
 
 const app = express();
-const uploadsDir = path.join(__dirname, "uploads");
-if (!fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
+const isVercelRuntime = () => Boolean(process.env.VERCEL);
+const getUploadsDir = () => (
+    isVercelRuntime()
+        ? path.join(os.tmpdir(), "autohire-uploads")
+        : path.join(__dirname, "uploads")
+);
+
+try {
+    const initialUploadsDir = getUploadsDir();
+    if (!fs.existsSync(initialUploadsDir)) {
+        fs.mkdirSync(initialUploadsDir, { recursive: true });
+    }
+} catch (err) {
+    console.warn("[Server] Could not pre-create uploads directory:", err.message);
 }
 
 // Resume Upload Storage
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
-        cb(null, "uploads/");
+        const targetDir = getUploadsDir();
+        try {
+            if (!fs.existsSync(targetDir)) {
+                fs.mkdirSync(targetDir, { recursive: true });
+            }
+            cb(null, targetDir);
+        } catch (err) {
+            cb(err, targetDir);
+        }
     },
     filename: (req, file, cb) => {
         cb(null, Date.now() + "-" + file.originalname);
@@ -30,6 +50,7 @@ const jobAggregator = require("./job-aggregator.js");
 const ragEngine = require("./rag-engine.js");
 const studyPackGenerator = require("./study-pack-generator.js");
 const { parseResumeContextAwareFallback } = require("./context-resume-fallback.js");
+const { extractDocumentTextInNode } = require("./node-layout-extractor.js");
 
 function resolvePythonCommand() {
     if (process.env.PYTHON_COMMAND) return process.env.PYTHON_COMMAND;
@@ -603,69 +624,88 @@ app.get("/api/jobs", async (req, res) => {
 app.post(["/api/rag/analyze", "/api/analyzer", "/analyzer"], memoryUpload.single("file"), async (req, res) => {
     try {
         let resumeText = req.body ? (req.body.resume_text || "") : "";
+        const filename = (req.file && req.file.originalname) ? req.file.originalname : "uploaded_resume.txt";
         const companySkills = req.body ? (req.body.company_skills || req.body.target_skills || "") : "";
+        let extractedMeta = { columnCount: 1, method: "raw-text", links: [] };
 
         if (req.file && req.file.buffer) {
-            const bufStr = req.file.buffer.toString("utf-8");
-            const cleaned = bufStr.replace(/[^\x20-\x7E\s]/g, ' ').replace(/\s+/g, ' ').trim();
-            if (cleaned.length > 20) {
-                resumeText = (cleaned + "\n" + resumeText).trim();
+            const layoutExtracted = await extractDocumentTextInNode(req.file.buffer, filename);
+            if (layoutExtracted && layoutExtracted.text && layoutExtracted.text.length > 10) {
+                resumeText = (layoutExtracted.text + (resumeText ? "\n" + resumeText : "")).trim();
+                extractedMeta = {
+                    columnCount: layoutExtracted.columnCount || 1,
+                    method: layoutExtracted.method || "node-layout",
+                    links: layoutExtracted.links || []
+                };
             }
         }
 
-        // 1. Run RAG Engine Analysis which checks marksheets and document structure
+        // 1. Run context-aware document classification & RAG Engine Analysis
+        const contextParsed = parseResumeContextAwareFallback(resumeText, filename);
         const ragAnalysis = await ragEngine.analyzeResumeWithRag(resumeText, companySkills);
+        const enrichedRag = {
+            ...ragAnalysis,
+            document_type: ragAnalysis.document_type || contextParsed.document_type,
+            document_confidence: ragAnalysis.document_confidence ?? contextParsed.document_confidence,
+            classification_signals: ragAnalysis.classification_signals || contextParsed.classification_signals,
+            column_count: extractedMeta.columnCount,
+            extraction_method: extractedMeta.method,
+            context_parsed: contextParsed
+        };
 
-        if (ragAnalysis && ragAnalysis.is_valid_resume === false) {
-            return res.json(ragAnalysis);
+        if (enrichedRag.is_valid_resume === false) {
+            return res.json(enrichedRag);
         }
 
-        // 2. Try Python FastAPI Backend (app1.py on port 5503) if running
-        try {
-            const analyzerPort = process.env.ANALYZER_PORT || "5503";
-            const formData = new (require("form-data"))();
-            if (req.file) {
-                formData.append("file", req.file.buffer, req.file.originalname);
-            }
-            if (resumeText) {
-                formData.append("resume_text", resumeText);
-            }
-            if (companySkills) {
-                formData.append("company_skills", companySkills);
-            }
-
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-            const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/analyzer`, {
-                method: "POST",
-                body: formData,
-                headers: formData.getHeaders(),
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
-
-            if (upstream.ok) {
-                const pyResult = await upstream.json();
-                if (pyResult && pyResult.is_valid_resume === false) {
-                    return res.json(pyResult);
+        // 2. Try local Python FastAPI Backend (app1.py on port 5503) when running locally
+        if (!isVercelRuntime()) {
+            try {
+                const analyzerPort = process.env.ANALYZER_PORT || "5503";
+                const formData = new FormData();
+                if (req.file && req.file.buffer) {
+                    const blob = new Blob([req.file.buffer], {
+                        type: req.file.mimetype || "application/octet-stream"
+                    });
+                    formData.append("file", blob, filename);
                 }
-                return res.json({
-                    ...ragAnalysis,
-                    ...pyResult,
-                    domain: pyResult.domain || ragAnalysis.domain,
-                    predicted_domain: pyResult.predicted_domain || ragAnalysis.predicted_domain,
-                    hackathon_odds: pyResult.hackathon_odds || ragAnalysis.hackathon_odds,
-                    internship_odds: pyResult.internship_odds || ragAnalysis.internship_odds,
-                    curriculum_alignment: pyResult.curriculum_alignment || ragAnalysis.curriculum_alignment
+                if (resumeText) {
+                    formData.append("resume_text", resumeText);
+                }
+                if (companySkills) {
+                    formData.append("company_skills", companySkills);
+                }
+
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 3500);
+
+                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/analyzer`, {
+                    method: "POST",
+                    body: formData,
+                    signal: controller.signal
                 });
+                clearTimeout(timeoutId);
+
+                if (upstream.ok) {
+                    const pyResult = await upstream.json();
+                    if (pyResult && pyResult.is_valid_resume === false) {
+                        return res.json(pyResult);
+                    }
+                    return res.json({
+                        ...enrichedRag,
+                        ...pyResult,
+                        domain: pyResult.domain || enrichedRag.domain,
+                        predicted_domain: pyResult.predicted_domain || enrichedRag.predicted_domain,
+                        hackathon_odds: pyResult.hackathon_odds || enrichedRag.hackathon_odds,
+                        internship_odds: pyResult.internship_odds || enrichedRag.internship_odds,
+                        curriculum_alignment: pyResult.curriculum_alignment || enrichedRag.curriculum_alignment
+                    });
+                }
+            } catch (pyErr) {
+                // Python service offline — fall back to Node RAG analysis
             }
-        } catch (pyErr) {
-            // Python service fallback to RAG Analysis
         }
 
-
-        return res.json(ragAnalysis);
+        return res.json(enrichedRag);
     } catch (err) {
         console.error("[Analyzer Error]:", err);
         return res.status(500).json({ error: "Resume processing error" });
@@ -678,125 +718,105 @@ app.post(["/api/resume/parse-autofill", "/api/rag/resume-autofill"], memoryUploa
         const uploadedFile = (req.files && req.files.length > 0) ? req.files[0] : req.file;
         let resumeText = (req.body && req.body.resume_text) ? String(req.body.resume_text) : "";
         let filename = (uploadedFile && uploadedFile.originalname) ? uploadedFile.originalname : "uploaded_resume.txt";
+        let extractedMeta = { columnCount: 1, method: "raw-text" };
 
-        // 1. Forward raw file/text directly to Python FastAPI Context-Aware Parser (5501 -> 5503 -> 5502)
-        for (const pyPort of ["5501", "5503", "5502"]) {
-            try {
-                const formData = new FormData();
-                if (uploadedFile && uploadedFile.buffer) {
-                    const blob = new Blob([uploadedFile.buffer], {
-                        type: uploadedFile.mimetype || "application/octet-stream"
+        if (!isVercelRuntime()) {
+            // 1. Forward raw file/text directly to Python FastAPI Context-Aware Parser (5501 -> 5503 -> 5502)
+            for (const pyPort of ["5501", "5503", "5502"]) {
+                try {
+                    const formData = new FormData();
+                    if (uploadedFile && uploadedFile.buffer) {
+                        const blob = new Blob([uploadedFile.buffer], {
+                            type: uploadedFile.mimetype || "application/octet-stream"
+                        });
+                        formData.append("resumeFile", blob, filename);
+                    }
+                    if (resumeText) {
+                        formData.append("resume_text", resumeText);
+                    }
+
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+                    const pyRes = await fetch(`http://127.0.0.1:${pyPort}/api/resume/parse-autofill`, {
+                        method: "POST",
+                        body: formData,
+                        signal: controller.signal
                     });
-                    formData.append("resumeFile", blob, filename);
-                }
-                if (resumeText) {
-                    formData.append("resume_text", resumeText);
-                }
+                    clearTimeout(timeoutId);
 
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
-
-                const pyRes = await fetch(`http://127.0.0.1:${pyPort}/api/resume/parse-autofill`, {
-                    method: "POST",
-                    body: formData,
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-
-                if (pyRes.ok) {
-                    const data = await pyRes.json();
-                    return res.json(data);
+                    if (pyRes.ok) {
+                        const data = await pyRes.json();
+                        return res.json(data);
+                    }
+                } catch (err) {
+                    // Try next port or context-aware Node fallback
                 }
-            } catch (err) {
-                // Try next port or context-aware Node fallback
             }
-        }
 
-        // 2. Bridge directly to Python context_resume_parser CLI if FastAPI HTTP servers are offline
-        if (uploadedFile && uploadedFile.buffer) {
-            try {
-                const pyResult = await new Promise((resolve, reject) => {
-                    const pyCmd = resolvePythonCommand();
-                    const child = spawn(
-                        pyCmd,
-                        ["-m", "context_resume_parser.cli", "--filename", filename],
-                        { cwd: __dirname, windowsHide: true }
-                    );
-                    let stdout = "";
-                    let stderr = "";
-                    const timer = setTimeout(() => {
-                        try { child.kill(); } catch (_) {}
-                        reject(new Error("Python CLI parser timeout"));
-                    }, 15000);
-                    child.stdout.on("data", chunk => { stdout += chunk.toString("utf8"); });
-                    child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
-                    child.on("error", err => {
-                        clearTimeout(timer);
-                        reject(err);
-                    });
-                    child.on("close", code => {
-                        clearTimeout(timer);
-                        if (code === 0 && stdout.trim()) {
-                            try {
-                                resolve(JSON.parse(stdout));
-                                return;
-                            } catch (parseErr) {
-                                reject(parseErr);
-                                return;
+            // 2. Bridge directly to Python context_resume_parser CLI if FastAPI HTTP servers are offline
+            if (uploadedFile && uploadedFile.buffer) {
+                try {
+                    const pyResult = await new Promise((resolve, reject) => {
+                        const pyCmd = resolvePythonCommand();
+                        const child = spawn(
+                            pyCmd,
+                            ["-m", "context_resume_parser.cli", "--filename", filename],
+                            { cwd: __dirname, windowsHide: true }
+                        );
+                        let stdout = "";
+                        let stderr = "";
+                        const timer = setTimeout(() => {
+                            try { child.kill(); } catch (_) {}
+                            reject(new Error("Python CLI parser timeout"));
+                        }, 15000);
+                        child.stdout.on("data", chunk => { stdout += chunk.toString("utf8"); });
+                        child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
+                        child.on("error", err => {
+                            clearTimeout(timer);
+                            reject(err);
+                        });
+                        child.on("close", code => {
+                            clearTimeout(timer);
+                            if (code === 0 && stdout.trim()) {
+                                try {
+                                    resolve(JSON.parse(stdout));
+                                    return;
+                                } catch (parseErr) {
+                                    reject(parseErr);
+                                    return;
+                                }
                             }
-                        }
-                        reject(new Error(stderr || `Python CLI exited with ${code}`));
+                            reject(new Error(stderr || `Python CLI exited with ${code}`));
+                        });
+                        child.stdin.write(uploadedFile.buffer);
+                        child.stdin.end();
                     });
-                    child.stdin.write(uploadedFile.buffer);
-                    child.stdin.end();
-                });
-                if (pyResult && pyResult.success) {
-                    return res.json(pyResult);
+                    if (pyResult && pyResult.success) {
+                        return res.json(pyResult);
+                    }
+                } catch (cliErr) {
+                    // Fall through to pure Node layout-aware extractor
                 }
-            } catch (cliErr) {
-                // Fall through to pure Node decompression fallback
             }
         }
 
-        // 3. Context-aware Node fallback (with FlateDecode PDF stream decompression instead of raw binary garbage)
+        // 3. Pure Node layout-aware PDF/DOCX extractor & context-aware parser (Vercel & local fallback)
         if (uploadedFile && uploadedFile.buffer && !resumeText) {
-            if (filename.toLowerCase().endsWith(".pdf")) {
-                const zlib = require("zlib");
-                const latinStr = uploadedFile.buffer.toString("latin1");
-                const extractedParts = [];
-                const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
-                let match;
-                while ((match = streamRe.exec(latinStr)) !== null) {
-                    const streamBuf = Buffer.from(match[1], "latin1");
-                    let decoded = match[1];
-                    try {
-                        decoded = zlib.inflateSync(streamBuf).toString("latin1");
-                    } catch (_) {}
-                    const tjMatches = decoded.match(/\(([^()]*)\)\s*T[jJ]/g) || [];
-                    tjMatches.forEach(item => {
-                        const inner = item.replace(/^\(|\)\s*T[jJ]$/g, "").replace(/\\([()\\])/g, "$1");
-                        if (/[A-Za-z0-9]/.test(inner)) extractedParts.push(inner);
-                    });
-                    const tjArrMatches = decoded.match(/\[[^\]]*\]\s*TJ/g) || [];
-                    tjArrMatches.forEach(arrItem => {
-                        const parts = [];
-                        const strRe = /\(([^()]*)\)/g;
-                        let sm;
-                        while ((sm = strRe.exec(arrItem)) !== null) {
-                            parts.push(sm[1].replace(/\\([()\\])/g, "$1"));
-                        }
-                        const joinedArr = parts.join("").trim();
-                        if (/[A-Za-z0-9]/.test(joinedArr)) extractedParts.push(joinedArr);
-                    });
-                }
-                resumeText = extractedParts.join("\n").trim();
-            } else {
-                resumeText = uploadedFile.buffer.toString("utf-8");
-            }
+            const extracted = await extractDocumentTextInNode(uploadedFile.buffer, filename);
+            resumeText = (extracted && extracted.text) ? extracted.text : "";
+            extractedMeta = {
+                columnCount: (extracted && extracted.columnCount) || 1,
+                method: (extracted && extracted.method) || "node-layout"
+            };
         }
 
         const result = parseResumeContextAwareFallback(resumeText, filename);
-        return res.json(result);
+        return res.json({
+            ...result,
+            column_count: extractedMeta.columnCount,
+            extraction_method: extractedMeta.method
+        });
     } catch (e) {
         console.error("[Node Resume Parse Error]:", e);
         return res.status(500).json({ success: false, error: e.message });
@@ -811,17 +831,19 @@ app.get("/api/courses", async (req, res) => {
         const lvl = req.query.level || "";
         const cat = req.query.category || "";
 
-        try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 2000);
-            const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses?query=${encodeURIComponent(q)}&level=${encodeURIComponent(lvl)}&category=${encodeURIComponent(cat)}`, {
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
-            if (upstream.ok) {
-                return res.json(await upstream.json());
-            }
-        } catch (e) {}
+        if (!isVercelRuntime()) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 2000);
+                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses?query=${encodeURIComponent(q)}&level=${encodeURIComponent(lvl)}&category=${encodeURIComponent(cat)}`, {
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+                if (upstream.ok) {
+                    return res.json(await upstream.json());
+                }
+            } catch (e) {}
+        }
 
         const courses = (ragEngine.coursesData || []).filter(c => {
             if (lvl && c.level !== lvl.toUpperCase()) return false;
@@ -855,17 +877,19 @@ app.get("/api/courses/:course_name/subjects", async (req, res) => {
         const analyzerPort = process.env.ANALYZER_PORT || "5503";
         const courseName = req.params.course_name;
 
-        try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 2000);
-            const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses/${encodeURIComponent(courseName)}/subjects`, {
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
-            if (upstream.ok) {
-                return res.json(await upstream.json());
-            }
-        } catch (e) {}
+        if (!isVercelRuntime()) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 2000);
+                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses/${encodeURIComponent(courseName)}/subjects`, {
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+                if (upstream.ok) {
+                    return res.json(await upstream.json());
+                }
+            } catch (e) {}
+        }
 
         const found = (ragEngine.coursesData || []).find(c => c.name.toLowerCase() === courseName.toLowerCase());
         if (!found) return res.status(404).json({ error: "Course not found" });
@@ -885,28 +909,40 @@ app.post("/api/courses/audit-custom", memoryUpload.single("file"), async (req, r
     try {
         const analyzerPort = process.env.ANALYZER_PORT || "5503";
         const targetCourse = req.body ? (req.body.target_course || "") : "";
-        const resumeText = req.body ? (req.body.resume_text || "") : "";
+        let resumeText = req.body ? (req.body.resume_text || "") : "";
 
-        try {
-            const FormData = require("form-data");
-            const formData = new FormData();
-            formData.append("target_course", targetCourse);
-            if (resumeText) formData.append("resume_text", resumeText);
-            if (req.file) formData.append("file", req.file.buffer, req.file.originalname);
-
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 3500);
-            const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses/audit-custom`, {
-                method: "POST",
-                body: formData,
-                headers: formData.getHeaders(),
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
-            if (upstream.ok) {
-                return res.json(await upstream.json());
+        if (req.file && req.file.buffer && !resumeText) {
+            const layoutExtracted = await extractDocumentTextInNode(req.file.buffer, req.file.originalname || "resume.pdf");
+            if (layoutExtracted && layoutExtracted.text) {
+                resumeText = layoutExtracted.text;
             }
-        } catch (e) {}
+        }
+
+        if (!isVercelRuntime()) {
+            try {
+                const formData = new FormData();
+                formData.append("target_course", targetCourse);
+                if (resumeText) formData.append("resume_text", resumeText);
+                if (req.file && req.file.buffer) {
+                    const blob = new Blob([req.file.buffer], {
+                        type: req.file.mimetype || "application/octet-stream"
+                    });
+                    formData.append("file", blob, req.file.originalname || "resume.pdf");
+                }
+
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 3500);
+                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses/audit-custom`, {
+                    method: "POST",
+                    body: formData,
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+                if (upstream.ok) {
+                    return res.json(await upstream.json());
+                }
+            } catch (e) {}
+        }
 
         const audit = ragEngine.auditCourseInRag(targetCourse, resumeText);
         const pathway = ragEngine.getHigherEdPathwaysInRag({
@@ -1044,81 +1080,33 @@ app.get("/api/rag/search", async (req, res) => {
     });
 });
 
-// --- Combined Resume Analyzer Endpoint (Python FastAPI + Node RAG Engine) ---
-app.post(["/api/rag/analyze", "/analyzer", "/api/analyzer"], upload.single("file"), async (req, res) => {
-    const resumeText = (req.body && req.body.resume_text) || (req.file ? req.file.buffer.toString("utf8") : "") || "";
-    const targetSkills = (req.body && (req.body.company_skills || req.body.target_skills)) || "";
-
-    // 1. Run RAG Vector Grounded Analysis
-    const ragAnalysis = await ragEngine.analyzeResumeWithRag(resumeText, targetSkills);
-
-    // 2. Attempt Python FastAPI Backend (app1.py on port 5503) & merge results
-    try {
-        const analyzerPort = process.env.ANALYZER_PORT || "5503";
-        const formData = new (require("form-data"))();
-        if (req.file) {
-            formData.append("file", req.file.buffer || fs.readFileSync(req.file.path), req.file.originalname);
-        }
-        if (resumeText) {
-            formData.append("resume_text", resumeText);
-        }
-        if (targetSkills) {
-            formData.append("company_skills", targetSkills);
-        }
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-        const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/analyzer`, {
-            method: "POST",
-            body: formData,
-            headers: formData.getHeaders(),
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-
-        if (upstream.ok) {
-            const pyResult = await upstream.json();
-            const merged = {
-                ...ragAnalysis,
-                ...pyResult,
-                domain: pyResult.domain || ragAnalysis.domain,
-                predicted_domain: pyResult.predicted_domain || ragAnalysis.predicted_domain,
-                hackathon_odds: pyResult.hackathon_odds || ragAnalysis.hackathon_odds,
-                internship_odds: pyResult.internship_odds || ragAnalysis.internship_odds,
-                overall_score: pyResult.overall_score || ragAnalysis.overall_score,
-                metrics: pyResult.metrics || ragAnalysis.metrics,
-                roadmap: (pyResult.roadmap && pyResult.roadmap.length > 0) ? pyResult.roadmap : ragAnalysis.roadmap,
-                study_roadmap: (pyResult.study_roadmap && pyResult.study_roadmap.length > 0) ? pyResult.study_roadmap : ragAnalysis.study_roadmap,
-                job_matches: (pyResult.job_matches && pyResult.job_matches.length > 0) ? pyResult.job_matches : ragAnalysis.job_matches,
-                suggested_jobs: (pyResult.suggested_jobs && pyResult.suggested_jobs.length > 0) ? pyResult.suggested_jobs : ragAnalysis.suggested_jobs,
-                verbatim_facts: pyResult.verbatim_facts || ragAnalysis.verbatim_facts,
-                taxonomy_analysis: pyResult.taxonomy_analysis || ragAnalysis.taxonomy_analysis,
-                competency_audit: pyResult.competency_audit || ragAnalysis.competency_audit,
-                precision_study_manual: pyResult.precision_study_manual || ragAnalysis.precision_study_manual,
-                compiled_typeset_manual: pyResult.compiled_typeset_manual || ragAnalysis.compiled_typeset_manual,
-                parsed_sections: pyResult.parsed_sections || ragAnalysis.parsed_sections,
-                feedback: Array.from(new Set([...(ragAnalysis.feedback || []), ...(pyResult.feedback ? pyResult.feedback.map(f => typeof f === 'string' ? f : f.text) : [])]))
-            };
-            return res.json(merged);
-        }
-    } catch (e) {
-        // Python backend offline — return complete combined RAG analysis
-    }
-
-    return res.json(ragAnalysis);
-});
-
 // --- User Database & Session Management ---
-const usersFile = path.join(__dirname, "users.json");
+const bundledUsersFile = path.join(__dirname, "users.json");
 const sessions = new Map();
 const sessionSecret = process.env.SESSION_SECRET || "autohire-development-secret";
 const googleClientId = process.env.GOOGLE_CLIENT_ID || "985018230796-l4mivu7or4h81n86na3rpgu0c8ru53ot.apps.googleusercontent.com";
 
+function resolveWritableUsersFile() {
+    if (!isVercelRuntime()) return bundledUsersFile;
+    const tmpUsersFile = path.join(os.tmpdir(), "autohire-users.json");
+    try {
+        if (!fs.existsSync(tmpUsersFile) && fs.existsSync(bundledUsersFile)) {
+            fs.copyFileSync(bundledUsersFile, tmpUsersFile);
+        }
+    } catch (_) {}
+    return tmpUsersFile;
+}
+
 function readUsers() {
     try {
-        if (!fs.existsSync(usersFile)) return [];
-        return JSON.parse(fs.readFileSync(usersFile, "utf8"));
+        const targetFile = resolveWritableUsersFile();
+        if (fs.existsSync(targetFile)) {
+            return JSON.parse(fs.readFileSync(targetFile, "utf8"));
+        }
+        if (fs.existsSync(bundledUsersFile)) {
+            return JSON.parse(fs.readFileSync(bundledUsersFile, "utf8"));
+        }
+        return [];
     } catch (error) {
         return [];
     }
@@ -1126,7 +1114,8 @@ function readUsers() {
 
 function writeUsers(users) {
     try {
-        fs.writeFileSync(usersFile, JSON.stringify(users, null, 2), "utf8");
+        const targetFile = resolveWritableUsersFile();
+        fs.writeFileSync(targetFile, JSON.stringify(users, null, 2), "utf8");
     } catch (error) {
         console.error("Failed to write users.json:", error);
     }
@@ -2067,23 +2056,25 @@ app.post("/api/auth/configure-smtp", async (req, res) => {
 
         await testTransporter.verify();
 
-        // Update .env file
-        const envPath = path.join(__dirname, ".env");
-        let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf8") : "";
-        
-        if (envContent.includes("SMTP_PASS=")) {
-            envContent = envContent.replace(/SMTP_PASS=.*/g, `SMTP_PASS=${appPassword}`);
-        } else {
-            envContent += `\nSMTP_PASS=${appPassword}\n`;
-        }
+        // Persist .env locally only (Vercel Lambda filesystem is read-only)
+        if (!isVercelRuntime()) {
+            const envPath = path.join(__dirname, ".env");
+            let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf8") : "";
 
-        if (envContent.includes("SMTP_USER=")) {
-            envContent = envContent.replace(/SMTP_USER=.*/g, `SMTP_USER=${smtpUser}`);
-        } else {
-            envContent += `\nSMTP_USER=${smtpUser}\n`;
-        }
+            if (envContent.includes("SMTP_PASS=")) {
+                envContent = envContent.replace(/SMTP_PASS=.*/g, `SMTP_PASS=${appPassword}`);
+            } else {
+                envContent += `\nSMTP_PASS=${appPassword}\n`;
+            }
 
-        fs.writeFileSync(envPath, envContent, "utf8");
+            if (envContent.includes("SMTP_USER=")) {
+                envContent = envContent.replace(/SMTP_USER=.*/g, `SMTP_USER=${smtpUser}`);
+            } else {
+                envContent += `\nSMTP_USER=${smtpUser}\n`;
+            }
+
+            fs.writeFileSync(envPath, envContent, "utf8");
+        }
         process.env.SMTP_PASS = appPassword;
         process.env.SMTP_USER = smtpUser;
         mailTransporter = null; // reset cached transporter
@@ -2184,7 +2175,7 @@ app.post("/submit-registration", upload.single("resumeFile"), (req, res) => {
     let detectedIdentity = { fullName: "", dob: "" };
 
     if (req.file) {
-        const uploadPath = path.join(__dirname, "uploads", req.file.filename);
+        const uploadPath = req.file.path || path.join(getUploadsDir(), req.file.filename);
         const extension = path.extname(req.file.originalname).toLowerCase();
 
         if ([".txt", ".md", ".json", ".csv"].includes(extension)) {

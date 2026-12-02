@@ -6,6 +6,14 @@
             "destination": "/api/index.js"
         },
         {
+            "source": "/analyzer",
+            "destination": "/api/index.js"
+        },
+        {
+            "source": "/submit-registration",
+            "destination": "/api/index.js"
+        },
+        {
             "source": "/(.*)",
             "destination": "/$1"
         }
