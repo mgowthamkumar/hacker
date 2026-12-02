@@ -866,6 +866,8 @@
                             <button type="button" class="btn-reupload-sm" id="btnReuploadResume">Change Resume</button>
                         </div>
                     </div>
+
+                    <div id="resumeReviewContainer" style="display:none;"></div>
                 </div>
 
                 <!-- 2. Personal Information & Account Security -->
@@ -874,31 +876,31 @@
                     <div class="form-row">
                         <div class="form-group">
                             <label for="fullName">Full Name</label>
-                            <input type="text" id="fullName" name="fullName" placeholder="Your full name" required>
+                            <input type="text" id="fullName" name="fullName" autocomplete="name" placeholder="Your full name" required>
                         </div>
                         <div class="form-group">
                             <label for="emailAddress">Email Address</label>
-                            <input type="email" id="emailAddress" name="emailAddress" placeholder="you@example.com" required>
+                            <input type="email" id="emailAddress" name="emailAddress" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="you@example.com" required>
                         </div>
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="mobileNumber">Mobile Number</label>
-                            <input type="tel" id="mobileNumber" name="mobileNumber" placeholder="+91 9876543210" required>
+                            <input type="tel" id="mobileNumber" name="mobileNumber" autocomplete="tel" placeholder="+91 9876543210" required>
                         </div>
                         <div class="form-group">
                             <label for="dob">Date of Birth</label>
-                            <input type="date" id="dob" name="dob" required>
+                            <input type="date" id="dob" name="dob" autocomplete="bday" required>
                         </div>
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="accountPassword">Create Password</label>
-                            <input type="password" id="accountPassword" name="password" placeholder="Create your account password" required>
+                            <input type="password" id="accountPassword" name="password" autocomplete="new-password" placeholder="Create your account password" required>
                         </div>
                         <div class="form-group">
                             <label for="confirmPassword">Confirm Password</label>
-                            <input type="password" id="confirmPassword" placeholder="Repeat your password" required>
+                            <input type="password" id="confirmPassword" autocomplete="new-password" placeholder="Repeat your password" required>
                         </div>
                     </div>
                     <label class="show-password-wrap">
@@ -1011,6 +1013,8 @@
 
     <script src="api-config.js"></script>
     <script src="github-profile-service.js"></script>
+    <script src="context-resume-fallback.js"></script>
+    <script src="resume-autofill-review.js"></script>
     <script>
         const apiOrigin = window.AUTOHIRE_API_ORIGIN;
         let verifiedGitHubData = null;
@@ -1428,7 +1432,8 @@
 
         function autoFillInput(id, value) {
             const el = document.getElementById(id);
-            if (el && value) {
+            // Non-destructive: NEVER overwrite existing non-empty user input automatically
+            if (el && value && !String(el.value || "").trim()) {
                 el.value = value;
                 highlightPopulated(el);
             }
@@ -1439,6 +1444,31 @@
             setTimeout(() => el.classList.remove("field-auto-populated"), 2500);
         }
 
+        let latestParsedResumeMeta = null;
+        const resumeReviewCtrl = window.AutoHireResumeReview.createReviewController({
+            container: "#resumeReviewContainer",
+            fieldInputs: {
+                fullName: "fullName",
+                emailAddress: "emailAddress",
+                mobileNumber: "mobileNumber",
+                dob: "dob",
+                userType: "userType",
+                experienceLevel: "experienceLevel",
+                preferredDomain: "preferredDomain",
+                githubProfile: "githubProfile",
+                linkedinProfile: "linkedinProfile"
+            },
+            onApplied: (mergeSummary, fullParsed) => {
+                latestParsedResumeMeta = fullParsed;
+                if (mergeSummary.applied && mergeSummary.applied.githubProfile) {
+                    verifyGitHubAccount();
+                }
+                if (mergeSummary.applied && mergeSummary.applied.linkedinProfile) {
+                    verifyLinkedInAccount();
+                }
+            }
+        });
+
         async function handleResumeProcessing(file) {
             if (!file) return;
 
@@ -1447,13 +1477,13 @@
             ragSuccessCard.style.display = "none";
             ragProcessingContainer.style.display = "flex";
             ragProgressBar.style.width = "25%";
-            ragStatusTitle.textContent = "Step 1/3: Reading Document & Generating Semantic Chunks...";
-            ragStatusSub.textContent = `Analyzing ${file.name} (${(file.size / 1024).toFixed(1)} KB) into semantic vector passages...`;
+            ragStatusTitle.textContent = "Step 1/3: Reading Document & Preserving Layout Structure...";
+            ragStatusSub.textContent = `Analyzing ${file.name} (${(file.size / 1024).toFixed(1)} KB) with context-aware document intelligence...`;
 
             setTimeout(() => {
                 ragProgressBar.style.width = "60%";
-                ragStatusTitle.textContent = "Step 2/3: Computing Vector Embeddings & Profile Telemetry...";
-                ragStatusSub.textContent = "Model: all-MiniLM-L6-v2 (Vector Dim: 384) • Running RAG entity extraction...";
+                ragStatusTitle.textContent = "Step 2/3: Running Hybrid Regex + NLP + Validation...";
+                ragStatusSub.textContent = "Checking document type, ownership context, and evidence verification...";
             }, 350);
 
             const formData = new FormData();
@@ -1462,9 +1492,10 @@
 
             let parsedResult = null;
 
-            // Candidate URLs: FastAPI (5501) -> Node (8800) -> In-browser fallback
+            // Candidate URLs: FastAPI (5501) -> Analyzer FastAPI (5503) -> Node (8800) -> Context-Aware JS fallback
             const candidateUrls = [
                 `${window.AUTOHIRE_FASTAPI_ORIGIN || "http://127.0.0.1:5501"}/api/resume/parse-autofill`,
+                `${window.AUTOHIRE_ANALYZER_ORIGIN || "http://127.0.0.1:5503"}/api/resume/parse-autofill`,
                 `${window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800"}/api/resume/parse-autofill`
             ];
 
@@ -1476,7 +1507,7 @@
                     });
                     if (res.ok) {
                         const json = await res.json();
-                        if (json && (json.success || json.data)) {
+                        if (json && (json.success || json.data || json.candidate)) {
                             parsedResult = json;
                             break;
                         }
@@ -1486,7 +1517,7 @@
                 }
             }
 
-            // Client-side fallback if servers were offline
+            // Context-aware client-side fallback if servers were offline
             if (!parsedResult) {
                 try {
                     parsedResult = await clientSideParseResume(file);
@@ -1496,115 +1527,125 @@
             }
 
             ragProgressBar.style.width = "88%";
-            ragStatusTitle.textContent = "Step 3/3: Auto-Filling Fields & Launching Verification...";
-            ragStatusSub.textContent = "Populating profile options, GitHub & LinkedIn handles...";
+            ragStatusTitle.textContent = "Step 3/3: Evaluating Field Confidence & Evidence...";
+            ragStatusSub.textContent = "Prefilling only high-confidence resume fields; highlighting uncertain items...";
 
             await new Promise(r => setTimeout(r, 250));
-
             ragProgressBar.style.width = "100%";
 
-            if (parsedResult && parsedResult.data) {
-                const d = parsedResult.data;
+            if (parsedResult) {
+                latestParsedResumeMeta = parsedResult;
+                // Render interactive review panel (shows evidence, confidence, ambiguity choices, non-resume alerts)
+                resumeReviewCtrl.render(parsedResult);
 
-                // 1. Auto-fill text fields from analyzed resume
-                if (d.fullName) autoFillInput("fullName", d.fullName);
-                if (d.emailAddress) autoFillInput("emailAddress", d.emailAddress);
-                if (d.mobileNumber) autoFillInput("mobileNumber", d.mobileNumber);
-                if (d.dob) autoFillInput("dob", d.dob);
+                // CRITICAL: Only auto-prefill if document is a valid Resume or CV AND field has HIGH confidence!
+                if (parsedResult.allow_autofill && parsedResult.data) {
+                    const d = parsedResult.data;
+                    const cand = parsedResult.candidate || {};
 
-                // CRITICAL: Explicitly NEVER auto-fill password and confirm password!
-                // Candidate must choose their own permanent password for this profile
-                const accountPasswordInput = document.getElementById("accountPassword");
-                const confirmPasswordInput = document.getElementById("confirmPassword");
-                if (accountPasswordInput) {
-                    accountPasswordInput.value = "";
-                    accountPasswordInput.placeholder = "Enter your permanent password (required)";
-                }
-                if (confirmPasswordInput) {
-                    confirmPasswordInput.value = "";
-                    confirmPasswordInput.placeholder = "Confirm your permanent password";
-                }
+                    if (cand.full_name ? cand.full_name.auto_prefill : Boolean(d.fullName)) {
+                        autoFillInput("fullName", d.fullName);
+                    }
+                    if (cand.email ? cand.email.auto_prefill : Boolean(d.emailAddress)) {
+                        autoFillInput("emailAddress", d.emailAddress);
+                    }
+                    if (cand.phone ? cand.phone.auto_prefill : Boolean(d.mobileNumber)) {
+                        autoFillInput("mobileNumber", d.mobileNumber);
+                    }
+                    if (cand.dob ? cand.dob.auto_prefill : Boolean(d.dob)) {
+                        autoFillInput("dob", d.dob);
+                    }
 
-                // 2. Auto-fill select options
-                if (d.userType) {
-                    const sel = document.getElementById("userType");
-                    const target = d.userType.toLowerCase();
-                    for (let opt of sel.options) {
-                        if (opt.value === target || opt.value.includes(target) || target.includes(opt.value)) {
-                            sel.value = opt.value;
-                            highlightPopulated(sel);
-                            break;
+                    // CRITICAL: Explicitly NEVER auto-fill password and confirm password!
+                    const accountPasswordInput = document.getElementById("accountPassword");
+                    const confirmPasswordInput = document.getElementById("confirmPassword");
+                    if (accountPasswordInput) {
+                        accountPasswordInput.value = "";
+                        accountPasswordInput.placeholder = "Enter your permanent password (required)";
+                    }
+                    if (confirmPasswordInput) {
+                        confirmPasswordInput.value = "";
+                        confirmPasswordInput.placeholder = "Confirm your permanent password";
+                    }
+
+                    // Career preferences (non-destructive if already chosen)
+                    if (d.userType) {
+                        const sel = document.getElementById("userType");
+                        if (sel && !sel.value) {
+                            const target = d.userType.toLowerCase();
+                            for (let opt of sel.options) {
+                                if (opt.value === target || opt.value.includes(target) || target.includes(opt.value)) {
+                                    sel.value = opt.value;
+                                    highlightPopulated(sel);
+                                    break;
+                                }
+                            }
                         }
                     }
-                }
 
-                if (d.experienceLevel) {
-                    const sel = document.getElementById("experienceLevel");
-                    const target = d.experienceLevel.toLowerCase();
-                    const expMap = {
-                        "fresher": "fresher",
-                        "beginner": "beginner",
-                        "1-3": "beginner",
-                        "intermediate": "intermediate",
-                        "3-5": "intermediate",
-                        "experienced": "experienced",
-                        "5+": "experienced"
-                    };
-                    const mappedVal = expMap[target] || target;
-                    for (let opt of sel.options) {
-                        if (opt.value === mappedVal) {
-                            sel.value = opt.value;
-                            highlightPopulated(sel);
-                            break;
+                    if (d.experienceLevel) {
+                        const sel = document.getElementById("experienceLevel");
+                        const target = d.experienceLevel.toLowerCase();
+                        const expMap = {
+                            "fresher": "fresher", "beginner": "beginner", "1-3": "beginner",
+                            "intermediate": "intermediate", "3-5": "intermediate",
+                            "experienced": "experienced", "5+": "experienced"
+                        };
+                        const mappedVal = expMap[target] || target;
+                        for (let opt of sel.options) {
+                            if (opt.value === mappedVal) {
+                                sel.value = opt.value;
+                                highlightPopulated(sel);
+                                break;
+                            }
                         }
                     }
-                }
 
-                if (d.preferredDomain) {
-                    const sel = document.getElementById("preferredDomain");
-                    for (let opt of sel.options) {
-                        if (opt.value === d.preferredDomain) {
-                            sel.value = opt.value;
-                            highlightPopulated(sel);
-                            break;
+                    if (d.preferredDomain) {
+                        const sel = document.getElementById("preferredDomain");
+                        for (let opt of sel.options) {
+                            if (opt.value === d.preferredDomain) {
+                                sel.value = opt.value;
+                                highlightPopulated(sel);
+                                break;
+                            }
                         }
                     }
+
+                    // GitHub & LinkedIn only if high confidence
+                    let ghFilled = false;
+                    let liFilled = false;
+                    if ((cand.github ? cand.github.auto_prefill : Boolean(d.githubProfile)) && d.githubProfile) {
+                        const ghEl = document.getElementById("githubProfile");
+                        if (ghEl && !ghEl.value.trim()) {
+                            autoFillInput("githubProfile", d.githubProfile);
+                            ghFilled = true;
+                        }
+                    }
+                    if ((cand.linkedin ? cand.linkedin.auto_prefill : Boolean(d.linkedinProfile)) && d.linkedinProfile) {
+                        const liEl = document.getElementById("linkedinProfile");
+                        if (liEl && !liEl.value.trim()) {
+                            autoFillInput("linkedinProfile", d.linkedinProfile);
+                            liFilled = true;
+                        }
+                    }
+                    if (ghFilled) verifyGitHubAccount();
+                    if (liFilled) verifyLinkedInAccount();
                 }
 
-                // 3. Auto-fill GitHub & LinkedIn handles
-                let ghFilled = false;
-                let liFilled = false;
-
-                if (d.githubProfile) {
-                    autoFillInput("githubProfile", d.githubProfile);
-                    ghFilled = true;
-                }
-
-                if (d.linkedinProfile) {
-                    autoFillInput("linkedinProfile", d.linkedinProfile);
-                    liFilled = true;
-                }
-
-                // 4. PRESERVE & TRIGGER VERIFICATION PROCESS:
-                if (ghFilled) {
-                    verifyGitHubAccount();
-                }
-                if (liFilled) {
-                    verifyLinkedInAccount();
-                }
-
-                // Update UI to success state
                 ragProcessingContainer.style.display = "none";
                 ragSuccessCard.style.display = "flex";
                 ragFileName.textContent = file.name;
-                const chunksCount = (parsedResult.telemetry && parsedResult.telemetry.chunks_count) || (parsedResult.chunks && parsedResult.chunks.length) || 6;
-                ragStatsBadge.textContent = `${chunksCount} Semantic Chunks • Model: all-MiniLM-L6-v2 • Vector Memory Active`;
+                const chunksCount = (parsedResult.telemetry && parsedResult.telemetry.chunks_count) || (parsedResult.chunks && parsedResult.chunks.length) || 1;
+                const docBadge = (parsedResult.document_type || "document").toUpperCase();
+                ragStatsBadge.textContent = parsedResult.allow_autofill
+                    ? `${docBadge} Verified • ${chunksCount} Semantic Chunks • High-Confidence Prefill Only`
+                    : `⛔ ${docBadge} Detected • Auto-Fill Disabled (Review Below)`;
             } else {
-                // Graceful fallback
                 ragProcessingContainer.style.display = "none";
                 ragSuccessCard.style.display = "flex";
                 ragFileName.textContent = file.name;
-                ragStatsBadge.textContent = "Document uploaded successfully • Ready for verification";
+                ragStatsBadge.textContent = "Extraction unavailable • Enter profile details manually below";
             }
         }
 
@@ -1615,125 +1656,10 @@
                 reader.onerror = () => resolve("");
                 reader.readAsText(file);
             });
-
-            // Extract email
-            const emailMatch = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
-            const emailAddress = emailMatch ? emailMatch[0].toLowerCase() : "";
-
-            // Extract phone (e.g. 260 1103 740, +91 9876543210, etc.)
-            let mobileNumber = "";
-            const phonePatterns = [
-                /\b\d{3}[\s.-]\d{4}[\s.-]\d{3}\b/,
-                /\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/,
-                /(?:(?:\+|00)?\d{1,3}[\s-]?)?(?:\(?\d{2,5}\)?[\s-]?)?\d{3,5}[\s-]?\d{3,5}/
-            ];
-            for (const pat of phonePatterns) {
-                const match = text.match(pat);
-                if (match) {
-                    const digits = match[0].replace(/\D/g, "");
-                    if (digits.length >= 10 && digits.length <= 13) {
-                        mobileNumber = match[0].trim();
-                        break;
-                    }
-                }
+            if (window.AutoHireContextParserFallback) {
+                return window.AutoHireContextParserFallback.parseResumeContextAwareFallback(text, file.name || "resume.txt");
             }
-
-            // Extract name (supports all-caps names like GOWTHAM KUMAR M and title-case names)
-            let fullName = "";
-            const nameLabel = text.match(/(?:full\s*name|candidate\s*name|candidate|name)\s*[:\-]\s*([A-Za-z .'-]{2,50})/i);
-            if (nameLabel) {
-                const words = nameLabel[1].trim().split(/\s+/).filter(Boolean);
-                fullName = words.map(w => (w.length === 1 || w.endsWith(".")) ? w.toUpperCase() : (w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())).join(" ");
-            } else {
-                const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-                for (const line of lines.slice(0, 8)) {
-                    const clean = line.replace(/[^A-Za-z\s.'-]/g, "").trim();
-                    const words = clean.split(/\s+/).filter(Boolean);
-                    if (words.length >= 2 && words.length <= 4) {
-                        if (!/resume|curriculum|vitae|profile|email|phone|github|linkedin|objective|summary|experience|education|skills|projects/i.test(line)) {
-                            fullName = words.map(w => (w.length === 1 || w.endsWith(".")) ? w.toUpperCase() : (w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())).join(" ");
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Extract GitHub
-            let githubProfile = "";
-            const ghMatch = text.match(/(?:https?:\/\/)?(?:www\.)?github\.com\/([a-zA-Z0-9_\-\.]{2,38})/i) ||
-                             text.match(/\bgithub\b\s*[:\-]?\s*@?([a-zA-Z0-9_\-]{3,38})/i);
-            if (ghMatch) {
-                const u = ghMatch[1].replace(/[/.]/g, "").trim();
-                if (!/features|topics|explore|pricing/i.test(u)) githubProfile = `https://github.com/${u}`;
-            }
-
-            // Extract LinkedIn
-            let linkedinProfile = "";
-            const liMatch = text.match(/(?:https?:\/\/)?(?:www\.)?linkedin\.com\/(?:in|company)\/([a-zA-Z0-9_\-\.]{2,50})/i) ||
-                             text.match(/\blinkedin\b\s*[:\-]?\s*(?:in\/|@)?([a-zA-Z0-9_\-]{3,50})/i);
-            if (liMatch) {
-                const u = liMatch[1].replace(/[/.]/g, "").trim();
-                linkedinProfile = `https://www.linkedin.com/in/${u}`;
-            }
-
-            const lower = text.toLowerCase();
-            let preferredDomain = "ai";
-            if (/web development|react|node|html|frontend|fullstack/i.test(lower)) preferredDomain = "web_dev";
-            else if (/machine learning|scikit-learn|tensorflow|pytorch/i.test(lower)) preferredDomain = "ml";
-            else if (/data science|pandas|numpy|data analyst|tableau/i.test(lower)) preferredDomain = "data_science";
-            else if (/android|ios|flutter|mobile app|swift|kotlin/i.test(lower)) preferredDomain = "app_dev";
-            else if (/cyber security|penetration|cryptography|ethical hacking/i.test(lower)) preferredDomain = "cyber_security";
-            else if (/aws|azure|cloud|google cloud|devops|docker|kubernetes/i.test(lower)) preferredDomain = "cloud_computing";
-            else if (/figma|ui\/ux|wireframe|prototype/i.test(lower)) preferredDomain = "ui_ux";
-            else if (/blockchain|solidity|smart contract|web3/i.test(lower)) preferredDomain = "blockchain";
-
-            let experienceLevel = "fresher";
-            const yrMatch = lower.match(/(\d+)\+?\s*(?:years?|yrs?)\s*(?:of)?\s*(?:experience|exp)/);
-            if (yrMatch) {
-                const yrs = parseInt(yrMatch[1]);
-                if (yrs >= 5) experienceLevel = "experienced";
-                else if (yrs >= 3) experienceLevel = "intermediate";
-                else if (yrs >= 1) experienceLevel = "beginner";
-            }
-
-            let userType = "student";
-            if (/student|pursuing|undergraduate|semester/i.test(lower)) userType = "student";
-            else if (/software engineer|developer|consultant|full time/i.test(lower)) userType = "professional";
-
-            // Chunk document (280 chars, 35 overlap)
-            const chunks = [];
-            let start = 0;
-            const chunkSize = 280;
-            const overlap = 35;
-            let cId = 1;
-            while (start < text.length) {
-                const end = Math.min(start + chunkSize, text.length);
-                const chunk = text.substring(start, end).trim();
-                if (chunk) chunks.push({ chunk_id: cId++, content: chunk });
-                start = end < text.length ? end - overlap : text.length;
-            }
-
-            return {
-                success: true,
-                telemetry: {
-                    model: "all-MiniLM-L6-v2 (Client RAG)",
-                    vector_dimension: 384,
-                    chunks_count: Math.max(1, chunks.length),
-                    filename: file.name
-                },
-                chunks: chunks.slice(0, 6),
-                data: {
-                    fullName,
-                    emailAddress,
-                    mobileNumber,
-                    dob: "",
-                    userType,
-                    experienceLevel,
-                    preferredDomain,
-                    githubProfile,
-                    linkedinProfile
-                }
-            };
+            return { success: true, allow_autofill: false, document_type: "other", data: {} };
         }
 
         // 4. Pre-populate existing profile data if available
@@ -1780,6 +1706,12 @@
                 return;
             }
 
+            // Require explicit user confirmation if a resume was parsed and not yet confirmed
+            const confirmed = await resumeReviewCtrl.ensureConfirmedBeforeSave();
+            if (!confirmed) {
+                return;
+            }
+
             submitBtn.innerText = "Saving Profile & Synchronizing...";
             submitBtn.disabled = true;
 
@@ -1815,7 +1747,11 @@
                 linkedinProfile: canonicalLinkedinUrl,
                 linkedinUsername,
                 picture: userPicture,
-                projects: selectedProjects
+                projects: selectedProjects,
+                skills: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.data && latestParsedResumeMeta.data.skills) || "",
+                education: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.education) || [],
+                experience: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.experience) || [],
+                certifications: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.certifications) || []
             };
 
             const userAccount = {

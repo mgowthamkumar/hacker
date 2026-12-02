@@ -580,49 +580,35 @@ async def backendreal_parse_autofill_resume(
     resume_text: Optional[str] = Form("")
 ):
     """
-    RAG & Vector Embedding endpoint for uploaded resumes:
-    - Extracts text from PDF or raw input
-    - Chunks document into semantic vector passages
-    - Generates embeddings and extracts candidate profile telemetry
-    - Auto-detects GitHub, LinkedIn, and domain options
-    - Stores passages into Vector Store for RAG matching
+    Context-Aware Document Intelligence & RAG Auto-Fill endpoint:
+    - Extracts layout-preserving text and tables from PDF, DOCX, or raw input
+    - Classifies document type (resume, cv, cover_letter, job_application, other)
+    - Performs hybrid Regex + spaCy NLP + grounded LLM + Pydantic validation
+    - Auto-fills only verified high-confidence fields on valid resumes/CVs
+    - Stores passages into Vector Store for RAG matching only when valid resume/CV
     """
     target_file = resumeFile or file
     text = (resume_text or "").strip()
     filename = "uploaded_resume.txt"
+    content_bytes: Optional[bytes] = None
 
     if target_file:
         filename = target_file.filename or "uploaded_resume.pdf"
         try:
             content_bytes = await target_file.read()
-            ext = (filename.split(".")[-1] or "").lower()
-            if ext == "pdf":
-                try:
-                    import io
-                    from pypdf import PdfReader
-                    reader = PdfReader(io.BytesIO(content_bytes))
-                    extracted = "\n".join([page.extract_text() or "" for page in reader.pages])
-                    if extracted.strip():
-                        text = (extracted + "\n" + text).strip()
-                except Exception as ex:
-                    clean = re.sub(r"[^\x20-\x7E\n\r\t]", " ", content_bytes.decode("latin1", errors="ignore"))
-                    if len(clean) > 30:
-                        text = (clean + "\n" + text).strip()
-            else:
-                text = (content_bytes.decode("utf-8", errors="ignore") + "\n" + text).strip()
         except Exception as e:
             print("[PARSE-AUTOFILL ERROR]:", e)
 
-    result = parse_and_embed_resume(text, filename=filename)
+    result = parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
 
-    # Ingest chunks into server vector store
-    if result.get("chunks"):
+    # Ingest chunks into server vector store only for valid resume/CV documents
+    if result.get("allow_autofill") and result.get("chunks"):
         for chunk in result["chunks"]:
             RESUME_VECTOR_STORE.append({
                 "chunk_id": chunk.get("chunk_id"),
                 "content": chunk.get("content"),
                 "filename": filename,
-                "candidate": result.get("data", {}).get("fullName", "Candidate"),
+                "candidate": result.get("data", {}).get("fullName") or "Candidate",
                 "email": result.get("data", {}).get("emailAddress", ""),
                 "dimension": 384
             })
@@ -707,40 +693,51 @@ async def register_candidate_profile(request: Request):
 
     users = _load_persisted_users()
     existing_idx = next((i for i, u in enumerate(users) if (u.get("email") or "").lower() == email), -1)
+    existing_user = users[existing_idx] if existing_idx >= 0 else {}
+    existing_profile = existing_user.get("profile") or {}
+
+    def _pick(new_val, prev_val, default=""):
+        if new_val is not None and str(new_val).strip() != "":
+            return new_val
+        if prev_val is not None and str(prev_val).strip() != "":
+            return prev_val
+        return default
 
     salt, p_hash = ("", "")
     if password:
         salt, p_hash = _hash_permanent_password(password)
 
+    merged_projects = projects if projects else (existing_profile.get("projects") or existing_user.get("projects") or [])
     profile_obj = {
-        "fullName": full_name,
+        **existing_profile,
+        "fullName": _pick(full_name if full_name != "Candidate" else "", existing_profile.get("fullName"), "Candidate"),
         "emailAddress": email,
-        "mobileNumber": mobile,
-        "dob": dob,
-        "userType": user_type,
-        "experienceLevel": experience_level,
-        "preferredDomain": preferred_domain,
-        "githubProfile": github_profile,
-        "githubUsername": github_username,
-        "linkedinProfile": linkedin_profile,
-        "linkedinUsername": linkedin_username,
-        "picture": picture,
-        "projects": projects
+        "mobileNumber": _pick(mobile, existing_profile.get("mobileNumber"), ""),
+        "dob": _pick(dob, existing_profile.get("dob"), ""),
+        "userType": _pick(data.get("userType"), existing_profile.get("userType"), "student"),
+        "experienceLevel": _pick(data.get("experienceLevel"), existing_profile.get("experienceLevel"), "fresher"),
+        "preferredDomain": _pick(data.get("preferredDomain"), existing_profile.get("preferredDomain"), "ai"),
+        "githubProfile": _pick(github_profile, existing_profile.get("githubProfile"), ""),
+        "githubUsername": _pick(github_username, existing_profile.get("githubUsername"), ""),
+        "linkedinProfile": _pick(linkedin_profile, existing_profile.get("linkedinProfile"), ""),
+        "linkedinUsername": _pick(linkedin_username, existing_profile.get("linkedinUsername"), ""),
+        "picture": _pick(picture, existing_profile.get("picture"), ""),
+        "projects": merged_projects
     }
 
     user_obj = {
-        "id": users[existing_idx].get("id") if existing_idx >= 0 else secrets.token_hex(16),
-        "name": full_name,
+        "id": existing_user.get("id") if existing_idx >= 0 else secrets.token_hex(16),
+        "name": profile_obj["fullName"],
         "email": email,
-        "passwordSalt": salt or (users[existing_idx].get("passwordSalt", "") if existing_idx >= 0 else ""),
-        "passwordHash": p_hash or (users[existing_idx].get("passwordHash", "") if existing_idx >= 0 else ""),
-        "password": password or (users[existing_idx].get("password", "") if existing_idx >= 0 else ""),
-        "picture": picture,
-        "githubProfile": github_profile,
-        "githubUsername": github_username,
-        "linkedinProfile": linkedin_profile,
-        "linkedinUsername": linkedin_username,
-        "projects": projects,
+        "passwordSalt": salt or existing_user.get("passwordSalt", ""),
+        "passwordHash": p_hash or existing_user.get("passwordHash", ""),
+        "password": password or existing_user.get("password", ""),
+        "picture": profile_obj["picture"],
+        "githubProfile": profile_obj["githubProfile"],
+        "githubUsername": profile_obj["githubUsername"],
+        "linkedinProfile": profile_obj["linkedinProfile"],
+        "linkedinUsername": profile_obj["linkedinUsername"],
+        "projects": merged_projects,
         "profile": profile_obj,
         "isVerified": True,
         "emailVerified": True

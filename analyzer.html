@@ -13,6 +13,7 @@
 
     <script src="api-config.js"></script>
     <script src="courses-data.js"></script>
+    <script src="context-resume-fallback.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <script>
         if (window.pdfjsLib) {
@@ -1893,6 +1894,17 @@
         }
 
         function validateDocumentClientSide(text, filename = "") {
+            if (window.AutoHireContextParserFallback) {
+                const ctx = window.AutoHireContextParserFallback.parseResumeContextAwareFallback(text || "", filename || "document.txt");
+                if (ctx.document_type === "cover_letter" || ctx.document_type === "job_application") {
+                    return {
+                        isValid: false,
+                        isMarksheet: false,
+                        message: `⚠️ ${ctx.document_type.replace('_', ' ').toUpperCase()} Detected: ${ctx.document_type_evidence} Please upload a valid resume or CV.`,
+                        missingSections: [`Document classified as ${ctx.document_type}, not a Resume/CV`]
+                    };
+                }
+            }
             const textLower = (text || "").toLowerCase();
             const fnLower = (filename || "").toLowerCase();
 
@@ -2278,9 +2290,23 @@
             // 1. Render Section-Wise Extracted Resume Content (Human-Readable)
             const extractedResumeCard = document.getElementById('extracted-resume-card');
             const structuredView = document.getElementById('resume-structured-view');
+            const ctxParsed = data.context_parsed || (window.AutoHireContextParserFallback ? window.AutoHireContextParserFallback.parseResumeContextAwareFallback(window.currentExtractedText || "", "resume.txt") : null);
             const parsedSections = data.parsed_sections || parseResumeSectionsClient(window.currentExtractedText || "");
             if (extractedResumeCard && structuredView && parsedSections) {
                 renderExtractedResumeSections(parsedSections);
+                if (ctxParsed && ctxParsed.candidate) {
+                    const c = ctxParsed.candidate;
+                    const badges = [
+                        `Document Type: ${(ctxParsed.document_type || 'resume').toUpperCase()}`,
+                        c.full_name && c.full_name.value ? `Name: ${c.full_name.value} (${c.full_name.confidence_level})` : 'Name: Missing',
+                        c.email && c.email.value ? `Email: ${c.email.value} (${c.email.confidence_level})` : 'Email: Missing/Ambiguous',
+                        c.phone && c.phone.value ? `Phone: ${c.phone.value} (${c.phone.confidence_level})` : 'Phone: Missing/Ambiguous'
+                    ];
+                    const banner = document.createElement('div');
+                    banner.style.cssText = 'background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.3);border-radius:10px;padding:12px 14px;font-size:0.84rem;color:#e2e8f0;';
+                    banner.innerHTML = `<strong style="color:#38bdf8;">🧠 Context-Aware Ownership Verification:</strong> ${badges.join(' • ')}${ctxParsed.excluded_entities && ctxParsed.excluded_entities.length ? `<div style="margin-top:4px;color:#94a3b8;">🛡️ Excluded ${ctxParsed.excluded_entities.length} non-candidate entity/entities (greetings, recruiters, HR/office contacts, or ordinary words).</div>` : ''}`;
+                    structuredView.prepend(banner);
+                }
                 extractedResumeCard.style.display = 'block';
             }
 

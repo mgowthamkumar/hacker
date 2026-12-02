@@ -542,15 +542,29 @@
         </div>
 
         <form id="profile-form" onsubmit="saveProfile(event)">
+            <!-- AI Resume Auto-Fill & Context Verification Card -->
+            <div class="info-card" style="text-align:left; margin-bottom:18px; border-color:rgba(56, 189, 248, 0.35);">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                    <div>
+                        <label for="profileResumeFile" style="margin-bottom:4px; color:#38bdf8;">🧠 Context-Aware AI Resume Auto-Fill</label>
+                        <div style="font-size:12px; color:var(--text-muted);">Upload a Resume/CV (PDF, DOCX, TXT) to verify and safely merge new fields without overwriting existing data.</div>
+                    </div>
+                    <input type="file" id="profileResumeFile" accept=".pdf,.doc,.docx,.txt" style="display:none;">
+                    <button type="button" class="btn-pick-repos" id="btnProfileUploadResume">📄 Upload Resume to Auto-Fill</button>
+                </div>
+                <div id="profileResumeStatus" style="display:none; margin-top:10px; font-size:12px; color:#38bdf8;"></div>
+                <div id="profileResumeReviewContainer" style="display:none; margin-top:12px;"></div>
+            </div>
+
             <div class="info-group">
                 <div class="info-card">
-                    <label>Full Name</label>
-                    <input type="text" id="input-name" placeholder="Enter Full Name" required>
+                    <label for="input-name">Full Name</label>
+                    <input type="text" id="input-name" autocomplete="name" placeholder="Enter Full Name" required>
                 </div>
 
                 <div class="info-card">
-                    <label>Email Address</label>
-                    <input type="email" id="input-email" placeholder="Enter Email Address" required>
+                    <label for="input-email">Email Address</label>
+                    <input type="email" id="input-email" autocomplete="email" placeholder="Enter Email Address" required>
                 </div>
 
                 <div class="info-card">
@@ -641,6 +655,8 @@
     <div id="trusted-devices-container" style="width: 100%; max-width: 620px; margin-top: 24px; z-index:1; position:relative;"></div>
 
     <script src="github-profile-service.js"></script>
+    <script src="context-resume-fallback.js"></script>
+    <script src="resume-autofill-review.js"></script>
     <script>
         // 1. Canvas 3D Particle Mesh
         (function init3DCanvas() {
@@ -729,15 +745,108 @@
         const apiUrl = window.AUTOHIRE_API_URL || "http://127.0.0.1:8800/api/auth";
         let currentProfileProjects = [];
         let fetchedGitHubRepos = [];
+        let currentStoredProfile = {};
+        let latestProfileResumeMeta = null;
+
+        const profileReviewCtrl = window.AutoHireResumeReview.createReviewController({
+            container: "#profileResumeReviewContainer",
+            fieldInputs: {
+                fullName: "input-name",
+                emailAddress: "input-email",
+                skills: "input-skills",
+                githubProfile: "input-github",
+                linkedinProfile: "input-linkedin"
+            },
+            onApplied: (mergeSummary, fullParsed) => {
+                latestProfileResumeMeta = fullParsed;
+                if (mergeSummary.applied) {
+                    if (mergeSummary.applied.mobileNumber) currentStoredProfile.mobileNumber = mergeSummary.applied.mobileNumber;
+                    if (mergeSummary.applied.dob) currentStoredProfile.dob = mergeSummary.applied.dob;
+                    if (mergeSummary.applied.location) currentStoredProfile.location = mergeSummary.applied.location;
+                    if (Array.isArray(mergeSummary.applied.education) && mergeSummary.applied.education.length) {
+                        currentStoredProfile.education = mergeSummary.applied.education;
+                    }
+                    if (Array.isArray(mergeSummary.applied.experience) && mergeSummary.applied.experience.length) {
+                        currentStoredProfile.experience = mergeSummary.applied.experience;
+                    }
+                    if (Array.isArray(mergeSummary.applied.certifications) && mergeSummary.applied.certifications.length) {
+                        currentStoredProfile.certifications = mergeSummary.applied.certifications;
+                    }
+                    if (mergeSummary.applied.githubProfile) verifyGitHubInProfile(false);
+                    if (mergeSummary.applied.linkedinProfile) verifyLinkedInInProfile(false);
+                    if (mergeSummary.applied.skills) {
+                        const skillsInput = document.getElementById("input-skills");
+                        if (skillsInput) skillsInput.value = mergeSummary.applied.skills;
+                    }
+                }
+                updateHeader({
+                    ...currentStoredProfile,
+                    fullName: document.getElementById("input-name").value,
+                    domain: document.getElementById("input-domain").value
+                });
+                updateSocialBadges({});
+            }
+        });
+
+        async function handleProfileResumeUpload(file) {
+            if (!file) return;
+            const statusEl = document.getElementById("profileResumeStatus");
+            if (statusEl) {
+                statusEl.style.display = "block";
+                statusEl.textContent = `⏳ Parsing ${file.name} with context-aware document intelligence...`;
+            }
+
+            const formData = new FormData();
+            formData.append("resumeFile", file);
+            formData.append("file", file);
+
+            let parsedResult = null;
+            const candidateUrls = [
+                `${window.AUTOHIRE_FASTAPI_ORIGIN || "http://127.0.0.1:5501"}/api/resume/parse-autofill`,
+                `${window.AUTOHIRE_ANALYZER_ORIGIN || "http://127.0.0.1:5503"}/api/resume/parse-autofill`,
+                `${window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800"}/api/resume/parse-autofill`
+            ];
+
+            for (const url of candidateUrls) {
+                try {
+                    const res = await fetch(url, { method: "POST", body: formData });
+                    if (res.ok) {
+                        const json = await res.json();
+                        if (json && (json.success || json.candidate)) {
+                            parsedResult = json;
+                            break;
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            if (!parsedResult && window.AutoHireContextParserFallback) {
+                const text = await file.text().catch(() => "");
+                parsedResult = window.AutoHireContextParserFallback.parseResumeContextAwareFallback(text, file.name);
+            }
+
+            if (parsedResult) {
+                latestProfileResumeMeta = parsedResult;
+                profileReviewCtrl.render(parsedResult);
+                if (statusEl) {
+                    statusEl.textContent = parsedResult.allow_autofill
+                        ? `✅ Parsed ${file.name} (${parsedResult.document_type.toUpperCase()}). Review fields and confirm before saving.`
+                        : `⛔ ${file.name} identified as ${parsedResult.document_type}. Auto-fill disabled.`;
+                }
+            } else if (statusEl) {
+                statusEl.textContent = "⚠️ Could not parse file automatically. You can edit your fields manually below.";
+            }
+        }
 
         function loadProfileData() {
             const localUser = JSON.parse(localStorage.getItem("autoHireProfile") || localStorage.getItem("loggedInUser") || "null") || {};
             const profile = localUser.profile || localUser;
+            currentStoredProfile = { ...profile };
 
-            document.getElementById("input-name").value = profile.fullName || profile.name || "Candidate User";
-            document.getElementById("input-email").value = profile.emailAddress || profile.email || "candidate@autohire.ai";
+            document.getElementById("input-name").value = profile.fullName || profile.name || "";
+            document.getElementById("input-email").value = profile.emailAddress || profile.email || "";
             document.getElementById("input-domain").value = profile.domain || profile.preferredDomain || "Engineering & Computer Science";
-            document.getElementById("input-skills").value = profile.skills || "Python, SQL, React, Git";
+            document.getElementById("input-skills").value = profile.skills || "";
 
             if (profile.githubProfile) {
                 document.getElementById("input-github").value = profile.githubProfile;
@@ -1086,9 +1195,14 @@
             renderProfileProjects();
         };
 
-        // 7. Save Profile Handler with Full Account Synchronization
-        function saveProfile(event) {
+        // 7. Save Profile Handler with Non-Destructive Merge & Confirmation
+        async function saveProfile(event) {
             event.preventDefault();
+
+            const confirmed = await profileReviewCtrl.ensureConfirmedBeforeSave();
+            if (!confirmed) {
+                return;
+            }
 
             const rawGh = document.getElementById("input-github").value.trim();
             const rawLi = document.getElementById("input-linkedin").value.trim();
@@ -1098,20 +1212,27 @@
             const liUsername = AutoHireGitHub.extractLinkedInUsername(rawLi);
             const canonicalLi = AutoHireGitHub.formatLinkedInUrl(rawLi);
 
+            const nameVal = document.getElementById("input-name").value.trim();
+            const emailVal = document.getElementById("input-email").value.trim().toLowerCase();
+            const domainVal = document.getElementById("input-domain").value;
+            const skillsVal = document.getElementById("input-skills").value.trim();
+
             const profileData = {
-                fullName: document.getElementById("input-name").value.trim(),
-                name: document.getElementById("input-name").value.trim(),
-                emailAddress: document.getElementById("input-email").value.trim().toLowerCase(),
-                email: document.getElementById("input-email").value.trim().toLowerCase(),
-                domain: document.getElementById("input-domain").value,
-                preferredDomain: document.getElementById("input-domain").value,
-                skills: document.getElementById("input-skills").value.trim(),
-                githubProfile: canonicalGh,
-                githubUsername: ghUsername,
-                linkedinProfile: canonicalLi,
-                linkedinUsername: liUsername,
-                projects: currentProfileProjects
+                ...currentStoredProfile,
+                fullName: nameVal || currentStoredProfile.fullName || "",
+                name: nameVal || currentStoredProfile.name || "",
+                emailAddress: emailVal || currentStoredProfile.emailAddress || "",
+                email: emailVal || currentStoredProfile.email || "",
+                domain: domainVal || currentStoredProfile.domain || "",
+                preferredDomain: domainVal || currentStoredProfile.preferredDomain || "",
+                skills: skillsVal || currentStoredProfile.skills || "",
+                githubProfile: canonicalGh || currentStoredProfile.githubProfile || "",
+                githubUsername: ghUsername || currentStoredProfile.githubUsername || "",
+                linkedinProfile: canonicalLi || currentStoredProfile.linkedinProfile || "",
+                linkedinUsername: liUsername || currentStoredProfile.linkedinUsername || "",
+                projects: currentProfileProjects && currentProfileProjects.length ? currentProfileProjects : (currentStoredProfile.projects || [])
             };
+            currentStoredProfile = { ...profileData };
 
             // Save in unified local storage and accounts list
             AutoHireGitHub.saveAccount(profileData, profileData);
@@ -1123,13 +1244,13 @@
             // Background sync with server if online
             const apiOrigin = window.AUTOHIRE_API_ORIGIN;
             fetch(`${apiOrigin}/api/profile`, {
-                method: "POST",
+                method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 credentials: "include",
                 body: JSON.stringify(profileData)
             }).catch(() => { });
 
-            alert("✅ Profile updated successfully!\nYour verified GitHub account, LinkedIn profile, and featured project repositories have been synchronized.");
+            alert("✅ Profile updated successfully!\nYour verified details, GitHub account, LinkedIn profile, and featured project repositories have been synchronized.");
         }
 
         function goDashboard() {
@@ -1162,7 +1283,19 @@
             }
         }
 
-        window.addEventListener("DOMContentLoaded", loadProfileData);
+        window.addEventListener("DOMContentLoaded", () => {
+            loadProfileData();
+            const btnUpload = document.getElementById("btnProfileUploadResume");
+            const fileInput = document.getElementById("profileResumeFile");
+            if (btnUpload && fileInput) {
+                btnUpload.addEventListener("click", () => fileInput.click());
+                fileInput.addEventListener("change", () => {
+                    if (fileInput.files && fileInput.files[0]) {
+                        handleProfileResumeUpload(fileInput.files[0]);
+                    }
+                });
+            }
+        });
     </script>
 </body>
 </html>

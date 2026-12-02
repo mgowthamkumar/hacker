@@ -336,23 +336,48 @@
         const users = getSavedAccounts();
 
         const existingIdx = users.findIndex(u => (u.email || "").toLowerCase() === email);
+        const existingUser = existingIdx >= 0 ? users[existingIdx] : {};
+        const existingProfile = existingUser.profile || {};
+
+        function pickNonEmpty(nextVal, prevVal, fallbackVal) {
+            if (nextVal !== undefined && nextVal !== null) {
+                if (typeof nextVal === "string") {
+                    if (nextVal.trim() !== "") return nextVal;
+                } else if (Array.isArray(nextVal)) {
+                    if (nextVal.length > 0) return nextVal;
+                } else {
+                    return nextVal;
+                }
+            }
+            if (prevVal !== undefined && prevVal !== null) {
+                if (typeof prevVal === "string" && prevVal.trim() !== "") return prevVal;
+                if (Array.isArray(prevVal) && prevVal.length > 0) return prevVal;
+                if (typeof prevVal !== "string" && !Array.isArray(prevVal)) return prevVal;
+            }
+            return fallbackVal;
+        }
 
         const mergedProfile = {
-            fullName: userObj.name || (profileObj && profileObj.fullName) || email.split("@")[0],
+            ...existingProfile,
+            fullName: pickNonEmpty(profileObj && profileObj.fullName, pickNonEmpty(userObj.name, existingProfile.fullName, ""), email.split("@")[0]),
             emailAddress: email,
-            mobileNumber: (profileObj && profileObj.mobileNumber) || "",
-            dob: (profileObj && profileObj.dob) || "",
-            userType: (profileObj && profileObj.userType) || "student",
-            experienceLevel: (profileObj && profileObj.experienceLevel) || "fresher",
-            preferredDomain: (profileObj && profileObj.preferredDomain) || "ai",
-            domain: (profileObj && (profileObj.domain || profileObj.preferredDomain)) || "Engineering & Computer Science",
-            skills: (profileObj && profileObj.skills) || "Python, React, SQL, Git",
-            githubProfile: (profileObj && profileObj.githubProfile) || userObj.githubProfile || "",
-            githubUsername: extractGitHubUsername((profileObj && profileObj.githubProfile) || userObj.githubProfile || ""),
-            linkedinProfile: (profileObj && profileObj.linkedinProfile) || userObj.linkedinProfile || "",
-            linkedinUsername: extractLinkedInUsername((profileObj && profileObj.linkedinProfile) || userObj.linkedinProfile || ""),
-            picture: (profileObj && profileObj.picture) || userObj.picture || userObj.avatar || "",
-            projects: (profileObj && profileObj.projects) || userObj.projects || []
+            mobileNumber: pickNonEmpty(profileObj && profileObj.mobileNumber, existingProfile.mobileNumber, ""),
+            dob: pickNonEmpty(profileObj && profileObj.dob, existingProfile.dob, ""),
+            location: pickNonEmpty(profileObj && profileObj.location, existingProfile.location, ""),
+            userType: pickNonEmpty(profileObj && profileObj.userType, existingProfile.userType, "student"),
+            experienceLevel: pickNonEmpty(profileObj && profileObj.experienceLevel, existingProfile.experienceLevel, "fresher"),
+            preferredDomain: pickNonEmpty(profileObj && profileObj.preferredDomain, existingProfile.preferredDomain, "ai"),
+            domain: pickNonEmpty(profileObj && (profileObj.domain || profileObj.preferredDomain), existingProfile.domain || existingProfile.preferredDomain, "Engineering & Computer Science"),
+            skills: pickNonEmpty(profileObj && profileObj.skills, existingProfile.skills, "Python, React, SQL, Git"),
+            githubProfile: pickNonEmpty(profileObj && profileObj.githubProfile, pickNonEmpty(userObj.githubProfile, existingProfile.githubProfile, ""), ""),
+            githubUsername: extractGitHubUsername(pickNonEmpty(profileObj && profileObj.githubProfile, pickNonEmpty(userObj.githubProfile, existingProfile.githubProfile, ""), "")),
+            linkedinProfile: pickNonEmpty(profileObj && profileObj.linkedinProfile, pickNonEmpty(userObj.linkedinProfile, existingProfile.linkedinProfile, ""), ""),
+            linkedinUsername: extractLinkedInUsername(pickNonEmpty(profileObj && profileObj.linkedinProfile, pickNonEmpty(userObj.linkedinProfile, existingProfile.linkedinProfile, ""), "")),
+            picture: pickNonEmpty(profileObj && profileObj.picture, pickNonEmpty(userObj.picture || userObj.avatar, existingProfile.picture, ""), ""),
+            projects: pickNonEmpty(profileObj && profileObj.projects, pickNonEmpty(userObj.projects, existingProfile.projects, []), []),
+            education: pickNonEmpty(profileObj && profileObj.education, existingProfile.education, []),
+            experience: pickNonEmpty(profileObj && profileObj.experience, existingProfile.experience, []),
+            certifications: pickNonEmpty(profileObj && profileObj.certifications, existingProfile.certifications, [])
         };
 
         const updatedUser = {

@@ -10,6 +10,9 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from fastapi.responses import FileResponse, HTMLResponse
+from context_resume_parser.document_extractor import analyze_document_structure, extract_text_and_tables_from_bytes
+from context_resume_parser.parser import parse_resume_context_aware
+from resume_profile_utils import parse_and_embed_resume
 
 app = FastAPI(title="AutoHire RAG AI Resume Analyzer API")
 
@@ -145,6 +148,9 @@ class AnalysisResult(BaseModel):
     compiled_typeset_manual: Optional[str] = None
     curriculum_alignment: Optional[dict] = None
     parsed_sections: Optional[dict] = None
+    document_type: Optional[str] = None
+    allow_autofill: Optional[bool] = None
+    context_parsed: Optional[dict] = None
 
 
 def check_personal_details_section(raw_text: str) -> bool:
@@ -190,6 +196,15 @@ def validate_resume_document(raw_text: str) -> tuple[bool, bool, str, list[str]]
     lower_text = raw_text.lower()
     words = re.findall(r"\b\w+\b", raw_text)
     word_count = len(words)
+
+    # 0. Context-Aware Document Type Check (reject cover letters & job postings)
+    doc_struct = analyze_document_structure(raw_text)
+    if doc_struct.document_type in ("cover_letter", "job_application"):
+        msg = (
+            f"⚠️ {doc_struct.document_type.replace('_', ' ').title()} Detected: "
+            f"{doc_struct.document_type_evidence} Please upload a complete resume or CV."
+        )
+        return False, False, msg, [f"Document classified as {doc_struct.document_type}, not a Resume/CV"]
 
     # 1. Marksheet / Academic Transcript / Non-resume Document Detection
     marksheet_keywords = [
@@ -342,42 +357,18 @@ def parse_resume_sections(raw_text: str) -> dict:
         "clean_formatted_text": ""
     }
 
-    # 1. Email
-    email_m = re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", cleaned)
-    if email_m:
-        sections["personal_info"]["email"] = email_m.group(0)
-
-    # 2. Phone
-    phone_m = re.search(r"(?:\+?\d{1,3}[-\s]?)?\(?\d{3,5}\)?[-\s]?\d{3,5}[-\s]?\d{3,5}", cleaned)
-    if phone_m and len(re.sub(r'\D', '', phone_m.group(0))) >= 10:
-        sections["personal_info"]["phone"] = phone_m.group(0).strip()
-
-    # 3. Links
-    li_m = re.search(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9_-]+", cleaned, re.IGNORECASE)
-    if li_m:
-        sections["personal_info"]["linkedin"] = li_m.group(0)
-
-    gh_m = re.search(r"(?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9_-]+", cleaned, re.IGNORECASE)
-    if gh_m:
-        sections["personal_info"]["github"] = gh_m.group(0)
+    # 1-4. Context-aware Personal Info (never picks greetings, HR emails, or company phones)
+    ctx_parsed = parse_resume_context_aware(cleaned)
+    cand = ctx_parsed.candidate
+    sections["personal_info"]["email"] = str(cand.email.value) if cand.email.value else ""
+    sections["personal_info"]["phone"] = str(cand.phone.value) if cand.phone.value else ""
+    sections["personal_info"]["linkedin"] = str(cand.linkedin.value) if cand.linkedin.value else ""
+    sections["personal_info"]["github"] = str(cand.github.value) if cand.github.value else ""
+    sections["personal_info"]["name"] = str(cand.full_name.value) if cand.full_name.value else ""
+    sections["personal_info"]["location"] = str(cand.location.value) if cand.location.value else ""
 
     if re.search(r"\bportfolio\b", cleaned, re.IGNORECASE):
         sections["personal_info"]["portfolio"] = "Portfolio"
-
-    # 4. Candidate Name & Location from Header
-    first_lines = [l.strip() for l in cleaned.splitlines() if l.strip()]
-    if first_lines:
-        top_str = first_lines[0]
-        pipe_parts = [p.strip() for p in top_str.split('|')]
-        if pipe_parts:
-            name_part = pipe_parts[0]
-            name_m = re.match(r"^([A-Z\s]{3,30})(?:\s+([A-Za-z\s,]+))?$", name_part)
-            if name_m:
-                sections["personal_info"]["name"] = name_m.group(1).strip()
-                if name_m.group(2):
-                    sections["personal_info"]["location"] = name_m.group(2).strip()
-            else:
-                sections["personal_info"]["name"] = name_part.split("  ")[0][:35]
 
     # 5. Section Boundary Splitting
     section_patterns = [
@@ -1301,11 +1292,27 @@ def canonicalize_skill(skill: str) -> str:
     return key
 
 def extract_resume_skills(raw_text: str) -> List[str]:
-    normalized = normalize_text(raw_text)
+    if not raw_text:
+        return []
+    lower_text = raw_text.lower()
     detected = []
+    # 1. Context-aware verified technical skills from parser
+    ctx = parse_resume_context_aware(raw_text)
+    for sk in ctx.skills:
+        detected.append(sk.name.lower())
+
+    # 2. Word-boundary alias matching (never substring-in-word like 'py' in 'happy' or 'ai' in 'email')
     for canonical, aliases in SKILL_ALIASES.items():
-        if any(normalize_text(alias) in normalized for alias in aliases):
-            detected.append(canonical)
+        for alias in aliases:
+            alias_low = alias.lower().strip()
+            if len(alias_low) <= 2 and alias_low not in ("c#",):
+                if not re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", raw_text):
+                    continue
+            elif not re.search(rf"(?<![a-z0-9]){re.escape(alias_low)}(?![a-z0-9])", lower_text):
+                continue
+            if canonical not in detected:
+                detected.append(canonical)
+            break
     return sorted(dict.fromkeys(detected))
 
 def parse_company_skills(company_skills: str) -> List[str]:
@@ -1578,56 +1585,56 @@ async def analyze_resume(
         )
 
     # Technical Skill Evaluation
-        tech_skills_score = min(100.0, float(len(detected_skills) * 22.0))
-        if tech_skills_score < 40.0:
-            tech_skills_score = 40.0
+    tech_skills_score = min(100.0, float(len(detected_skills) * 22.0))
+    if tech_skills_score < 40.0:
+        tech_skills_score = 40.0
 
-        if len(detected_skills) >= 3:
-            feedback.append({"type": "pass", "text": f"Technical Skills Analysis: Detected key tools across Programming, Web, Database & Software Tools ({', '.join(detected_skills[:5])})."})
-        else:
-            feedback.append({"type": "fail", "text": "Technical Skill Suggestion: Expand your Technical Skills section with Programming languages, Web Tech, Databases, or Developer Tools."})
+    if len(detected_skills) >= 3:
+        feedback.append({"type": "pass", "text": f"Technical Skills Analysis: Detected key tools across Programming, Web, Database & Software Tools ({', '.join(detected_skills[:5])})."})
+    else:
+        feedback.append({"type": "fail", "text": "Technical Skill Suggestion: Expand your Technical Skills section with Programming languages, Web Tech, Databases, or Developer Tools."})
 
-        # Action Verbs
-        action_verbs = ["achieved", "developed", "managed", "created", "led", "increased", "reduced",
-                        "designed", "implemented", "engineered", "launched", "orchestrated", "automated",
-                        "optimized", "built", "assisted", "supported", "coordinated", "handled", "improved"]
-        found_verbs = list(set([v for v in action_verbs if v in lower_text]))
-        action_score = min(100.0, float(len(found_verbs) * 25))
+    # Action Verbs
+    action_verbs = ["achieved", "developed", "managed", "created", "led", "increased", "reduced",
+                    "designed", "implemented", "engineered", "launched", "orchestrated", "automated",
+                    "optimized", "built", "assisted", "supported", "coordinated", "handled", "improved"]
+    found_verbs = list(set([v for v in action_verbs if v in lower_text]))
+    action_score = min(100.0, float(len(found_verbs) * 25))
 
-        if len(found_verbs) >= 2:
-            feedback.append({"type": "pass", "text": f"Action impact detected ({len(found_verbs)} key accomplishment verbs found)."})
-        else:
-            feedback.append({"type": "fail", "text": "Low action impact detected. Add stronger accomplishment verbs."})
+    if len(found_verbs) >= 2:
+        feedback.append({"type": "pass", "text": f"Action impact detected ({len(found_verbs)} key accomplishment verbs found)."})
+    else:
+        feedback.append({"type": "fail", "text": "Low action impact detected. Add stronger accomplishment verbs."})
 
-        # Quantifiable Metrics
-        numbers = re.findall(r'\b\d+(?:%|\b)', raw_text)
-        metrics_score = min(100.0, float(len(numbers) * 35))
+    # Quantifiable Metrics
+    numbers = re.findall(r'\b\d+(?:%|\b)', raw_text)
+    metrics_score = min(100.0, float(len(numbers) * 35))
 
-        if len(numbers) >= 2:
-            feedback.append({"type": "pass", "text": f"Quantifiable achievements detected ({len(numbers)} numerical data points)."})
-        else:
-            feedback.append({"type": "fail", "text": "Lacks measurable impact. Incorporate percentages, user counts, or metric data."})
+    if len(numbers) >= 2:
+        feedback.append({"type": "pass", "text": f"Quantifiable achievements detected ({len(numbers)} numerical data points)."})
+    else:
+        feedback.append({"type": "fail", "text": "Lacks measurable impact. Incorporate percentages, user counts, or metric data."})
 
-        # Structure & Length
-        required_sections = ["education", "experience", "skills"]
-        found_sections = [sec for sec in required_sections if sec in lower_text]
-        structure_score = (len(found_sections) / len(required_sections)) * 100.0
+    # Structure & Length
+    required_sections = ["education", "experience", "skills"]
+    found_sections = [sec for sec in required_sections if sec in lower_text]
+    structure_score = (len(found_sections) / len(required_sections)) * 100.0
 
-        if word_count < 100:
-            length_score = 60.0
-            feedback.append({"type": "fail", "text": f"Resume text is short ({word_count} words). Aim for 200–500 words."})
-        elif word_count > 600:
-            length_score = 75.0
-            feedback.append({"type": "fail", "text": f"Resume is verbose ({word_count} words). Condense key bullet points."})
-        else:
-            length_score = 100.0
-            feedback.append({"type": "pass", "text": f"Ideal concise length ({word_count} words)."})
+    if word_count < 100:
+        length_score = 60.0
+        feedback.append({"type": "fail", "text": f"Resume text is short ({word_count} words). Aim for 200–500 words."})
+    elif word_count > 600:
+        length_score = 75.0
+        feedback.append({"type": "fail", "text": f"Resume is verbose ({word_count} words). Condense key bullet points."})
+    else:
+        length_score = 100.0
+        feedback.append({"type": "pass", "text": f"Ideal concise length ({word_count} words)."})
 
-        # Grade calculation
-        raw_total = (tech_skills_score * 0.35) + (action_score * 0.25) + (metrics_score * 0.25) + (structure_score * 0.15)
-        total_score = min(100.0, round(raw_total))
+    # Grade calculation
+    raw_total = (tech_skills_score * 0.35) + (action_score * 0.25) + (metrics_score * 0.25) + (structure_score * 0.15)
+    total_score = min(100.0, round(raw_total))
 
-        grade = "A" if total_score >= 85 else ("B" if total_score >= 75 else ("C" if total_score >= 60 else "D"))
+    grade = "A" if total_score >= 85 else ("B" if total_score >= 75 else ("C" if total_score >= 60 else "D"))
 
     # 4. Job Suggestions tailored to Domain
     suggested_jobs = build_job_recommendations(raw_text, domain_name, company_skills)
@@ -1654,6 +1661,8 @@ async def analyze_resume(
     competency_result = audit_competency_gaps(extract_verbatim_facts(raw_text), taxonomy_result, raw_text)
     precision_manual = generate_precision_study_manual(taxonomy_result, competency_result)
     typeset_manual = compile_typeset_study_manual(taxonomy_result, competency_result, precision_manual)
+
+    context_parsed_payload = parse_and_embed_resume(raw_text, filename=file.filename if file and file.filename else "resume.txt")
 
     return AnalysisResult(
         is_valid_resume=is_valid_resume and is_complete_resume,
@@ -1692,8 +1701,27 @@ async def analyze_resume(
         precision_study_manual=precision_manual,
         compiled_typeset_manual=typeset_manual,
         curriculum_alignment=curriculum_alignment,
-        parsed_sections=parse_resume_sections(raw_text)
+        parsed_sections=parse_resume_sections(raw_text),
+        document_type=context_parsed_payload.get("document_type"),
+        allow_autofill=context_parsed_payload.get("allow_autofill"),
+        context_parsed=context_parsed_payload,
     )
+
+@app.post("/api/resume/parse-autofill")
+@app.post("/api/rag/resume-autofill")
+async def app1_parse_autofill_resume(
+    resumeFile: Optional[UploadFile] = File(None),
+    file: Optional[UploadFile] = File(None),
+    resume_text: Optional[str] = Form("")
+):
+    target = resumeFile or file
+    text = (resume_text or "").strip()
+    filename = "resume.pdf"
+    content_bytes: Optional[bytes] = None
+    if target:
+        filename = target.filename or "resume.pdf"
+        content_bytes = await target.read()
+    return parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
 
 @app.get("/api/courses")
 async def list_courses(query: str = "", level: Optional[str] = None, category: Optional[str] = None):
@@ -1751,31 +1779,9 @@ async def audit_custom_course(
     }
 
 def extract_text_from_file(file_bytes: bytes, filename: str) -> str:
-    ext = os.path.splitext(filename)[1].lower()
-
-    extracted = ""
-    if ext == ".txt":
-        extracted = file_bytes.decode("utf-8", errors="ignore")
-    elif ext == ".pdf":
-        try:
-            from pypdf import PdfReader
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as temp_file:
-                temp_file.write(file_bytes)
-                temp_path = temp_file.name
-
-            try:
-                reader = PdfReader(temp_path)
-                pages = [page.extract_text() or "" for page in reader.pages]
-                extracted = "\n".join(pages)
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-        except Exception:
-            clean = re.sub(r"[^\x20-\x7E\n\r\t]", " ", file_bytes.decode("latin1", errors="ignore"))
-            extracted = clean if len(clean) > 50 else filename
-    else:
-        extracted = file_bytes.decode("utf-8", errors="ignore")
-
+    extracted, _ = extract_text_and_tables_from_bytes(file_bytes, filename=filename)
+    if not extracted or len(extracted.strip()) < 3:
+        extracted = filename
     return clean_resume_text(extracted)
 
 

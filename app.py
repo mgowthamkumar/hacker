@@ -7,6 +7,7 @@ from pydantic import BaseModel
 import re
 
 from resume_profile_utils import resolve_profile_identity, parse_and_embed_resume
+from context_resume_parser.document_extractor import extract_text_and_tables_from_bytes
 
 # LangChain & Vector Store Imports
 from langchain_core.documents import Document
@@ -65,29 +66,15 @@ async def app_parse_autofill_resume(
     target = resumeFile or file
     text = (resume_text or "").strip()
     filename = "resume.pdf"
+    content_bytes: Optional[bytes] = None
     if target:
         filename = target.filename or "resume.pdf"
         try:
             content_bytes = await target.read()
-            ext = (filename.split(".")[-1] or "").lower()
-            if ext == "pdf":
-                try:
-                    import io
-                    from pypdf import PdfReader
-                    reader = PdfReader(io.BytesIO(content_bytes))
-                    extracted = "\n".join([page.extract_text() or "" for page in reader.pages])
-                    if extracted.strip():
-                        text = (extracted + "\n" + text).strip()
-                except Exception:
-                    clean = re.sub(r"[^\x20-\x7E\n\r\t]", " ", content_bytes.decode("latin1", errors="ignore"))
-                    if len(clean) > 30:
-                        text = (clean + "\n" + text).strip()
-            else:
-                text = (content_bytes.decode("utf-8", errors="ignore") + "\n" + text).strip()
         except Exception as e:
             print("[APP PARSE ERROR]:", e)
 
-    return parse_and_embed_resume(text, filename=filename)
+    return parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
 
 
 # ---------------------------------------------------------
@@ -118,7 +105,7 @@ async def submit_registration(
         if resumeFile:
             resume_info = f"Uploaded resume file named '{resumeFile.filename}'"
             contents = await resumeFile.read()
-            resume_text = contents.decode("utf-8", errors="ignore")
+            resume_text, _ = extract_text_and_tables_from_bytes(contents, filename=resumeFile.filename or "resume.pdf")
 
         resolved_full_name, resolved_dob = resolve_profile_identity(resume_text, fullName, dob)
         detected_name = resolved_full_name
@@ -254,54 +241,6 @@ async def query_rag_system(request: RAGQueryRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"RAG query failed: {str(e)}")
-
-
-# ---------------------------------------------------------
-# STEP 5: API Endpoint - Resume Embedding, Chunking & Auto-Fill
-# ---------------------------------------------------------
-@app.post("/api/resume/parse-autofill")
-@app.post("/api/rag/resume-autofill")
-async def app_parse_autofill_resume(
-    resumeFile: Optional[UploadFile] = File(None),
-    file: Optional[UploadFile] = File(None),
-    resume_text: Optional[str] = Form("")
-):
-    """
-    RAG & Vector Embedding endpoint for uploaded resumes:
-    - Extracts text from PDF or raw input
-    - Chunks document into semantic vector passages
-    - Generates embeddings and extracts candidate profile telemetry
-    - Auto-detects GitHub, LinkedIn, and career options
-    """
-    import re
-    target_file = resumeFile or file
-    text = (resume_text or "").strip()
-    filename = "uploaded_resume.txt"
-
-    if target_file:
-        filename = target_file.filename or "uploaded_resume.pdf"
-        try:
-            content_bytes = await target_file.read()
-            ext = (filename.split(".")[-1] or "").lower()
-            if ext == "pdf":
-                try:
-                    import io
-                    from pypdf import PdfReader
-                    reader = PdfReader(io.BytesIO(content_bytes))
-                    extracted = "\n".join([page.extract_text() or "" for page in reader.pages])
-                    if extracted.strip():
-                        text = (extracted + "\n" + text).strip()
-                except Exception:
-                    clean = re.sub(r"[^\x20-\x7E\n\r\t]", " ", content_bytes.decode("latin1", errors="ignore"))
-                    if len(clean) > 30:
-                        text = (clean + "\n" + text).strip()
-            else:
-                text = (content_bytes.decode("utf-8", errors="ignore") + "\n" + text).strip()
-        except Exception as e:
-            print("[APP PARSE-AUTOFILL ERROR]:", e)
-
-    result = parse_and_embed_resume(text, filename=filename)
-    return result
 
 
 # ---------------------------------------------------------
