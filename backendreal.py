@@ -22,8 +22,9 @@ ADZUNA_APP_ID = "d1f4b68d"
 ADZUNA_APP_KEY = "e5ffc11dd8e1b50c11a3b48cfa7149b7"
 COUNTRY_CODE = "in"
 
-# Previously deployed backend URL (Vercel) — used as an external service endpoint
-EXTERNAL_BACKEND_URL = "https://hacker-2t6h3vhn1-aihack.vercel.app"
+# Deployed backend URLs (Railway & Vercel) — used as external service endpoints
+RAILWAY_BACKEND_URL = os.getenv("RAILWAY_BACKEND_URL", "https://hacker-production-c3c633b9.up.railway.app")
+EXTERNAL_BACKEND_URL = os.getenv("EXTERNAL_BACKEND_URL", RAILWAY_BACKEND_URL)
 
 COMPANY_CAREER_LINKS = [
     ("Google", "https://careers.google.com/"),

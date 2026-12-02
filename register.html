@@ -1557,11 +1557,13 @@
 
             let parsedResult = null;
 
-            // Candidate URLs: FastAPI (5501) -> Analyzer FastAPI (5503) -> Node (8800) -> Context-Aware JS fallback
+            // Candidate URLs: FastAPI (5501) -> Analyzer FastAPI (5503) -> Node (8800) -> Railway -> Context-Aware JS fallback
+            const railwayOrigin = window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app";
             const candidateUrls = [
                 `${window.AUTOHIRE_FASTAPI_ORIGIN || "http://127.0.0.1:5501"}/api/resume/parse-autofill`,
                 `${window.AUTOHIRE_ANALYZER_ORIGIN || "http://127.0.0.1:5503"}/api/resume/parse-autofill`,
-                `${window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800"}/api/resume/parse-autofill`
+                `${window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800"}/api/resume/parse-autofill`,
+                `${railwayOrigin}/api/resume/parse-autofill`
             ];
 
             for (const url of candidateUrls) {
@@ -1904,10 +1906,12 @@
             formData.append("projects", JSON.stringify(selectedProjects));
 
             const apiOrigin = window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800";
+            const regRailwayOrigin = window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app";
             const candidateServerUrls = [
                 `${window.AUTOHIRE_FASTAPI_ORIGIN || "http://127.0.0.1:5501"}/submit-registration`,
                 `${window.AUTOHIRE_FASTAPI_ORIGIN || "http://127.0.0.1:5501"}/api/auth/register`,
-                `${apiOrigin}/submit-registration`
+                `${apiOrigin}/submit-registration`,
+                `${regRailwayOrigin}/submit-registration`
             ];
             for (const sUrl of candidateServerUrls) {
                 try {

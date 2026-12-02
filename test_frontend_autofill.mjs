@@ -548,3 +548,83 @@ test("Vercel serverless mode: parses compressed two-column PDF, DOCX, and persis
         }
     }
 });
+
+test("Railway backend URL wiring in api-config.js, sw.js, Express /health & /api/chat proxy", async () => {
+    const http = require("node:http");
+    const root = process.cwd();
+    const apiConfig = fs.readFileSync(path.join(root, "api-config.js"), "utf8");
+    const swJs = fs.readFileSync(path.join(root, "sw.js"), "utf8");
+    const backendPy = fs.readFileSync(path.join(root, "backendreal.py"), "utf8");
+    const railwayUrl = "https://hacker-production-c3c633b9.up.railway.app";
+
+    assert.ok(apiConfig.includes(railwayUrl));
+    assert.match(apiConfig, /AUTOHIRE_RAILWAY_ORIGIN/);
+    assert.match(apiConfig, /AUTOHIRE_RAG_CHAT_ORIGIN/);
+    assert.match(apiConfig, /autohire-pwa-v6/);
+    assert.match(swJs, /autohire-pwa-v6/);
+    assert.ok(backendPy.includes(railwayUrl));
+
+    for (const htmlFile of ["sign-in.html", "chatbot.html", "analyzer.html", "dashboard.html", "register.html", "profile.html"]) {
+        const html = fs.readFileSync(path.join(root, htmlFile), "utf8");
+        assert.ok(html.includes(railwayUrl), `${htmlFile} should include Railway backend URL`);
+    }
+
+    const app = require("./server.js");
+    const prevRagPort = process.env.RAG_CHAT_PORT;
+    const prevVercel = process.env.VERCEL;
+    delete process.env.VERCEL;
+
+    const stubRag = http.createServer((req, res) => {
+        if (req.url === "/api/chat" && req.method === "POST") {
+            let body = "";
+            req.on("data", chunk => { body += chunk; });
+            req.on("end", () => {
+                const parsed = JSON.parse(body || "{}");
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                    user: parsed.user_email,
+                    query: parsed.query,
+                    retrieved_context: ["Mock RAG context"],
+                    answer: "Based on knowledge base:\nMock RAG context"
+                }));
+            });
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    await new Promise(resolve => stubRag.listen(0, "127.0.0.1", resolve));
+    const stubPort = stubRag.address().port;
+    process.env.RAG_CHAT_PORT = String(stubPort);
+
+    const srv = await new Promise(resolve => {
+        const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
+    });
+
+    try {
+        const { port } = srv.address();
+        const baseUrl = `http://127.0.0.1:${port}`;
+        const healthRes = await fetch(`${baseUrl}/health`);
+        assert.equal(healthRes.status, 200);
+        const healthJson = await healthRes.json();
+        assert.equal(healthJson.status, "ok");
+        assert.equal(healthJson.railwayBackendUrl, railwayUrl);
+
+        const chatRes = await fetch(`${baseUrl}/api/chat`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: "Alice email", user_email: "alice@example.com" })
+        });
+        assert.equal(chatRes.status, 200);
+        const chatJson = await chatRes.json();
+        assert.equal(chatJson.query, "Alice email");
+        assert.deepEqual(chatJson.retrieved_context, ["Mock RAG context"]);
+    } finally {
+        await new Promise(resolve => srv.close(resolve));
+        await new Promise(resolve => stubRag.close(resolve));
+        if (prevRagPort === undefined) delete process.env.RAG_CHAT_PORT;
+        else process.env.RAG_CHAT_PORT = prevRagPort;
+        if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    }
+});

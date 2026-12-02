@@ -5,28 +5,44 @@
     // Determine the IP or hostname of the server for local WiFi / Mobile network support
     const serverHost = (hostname === "" || hostname === "null") ? "127.0.0.1" : hostname;
 
+    const RAILWAY_BACKEND_URL = "https://hacker-production-c3c633b9.up.railway.app";
+    const isLocalHost =
+        window.location.protocol === "file:" ||
+        window.location.port === "8800" ||
+        window.location.port === "5503" ||
+        window.location.port === "5501" ||
+        Boolean(hostname.match(/^192\.168\.|^10\.|^172\.(1[6-9]|2[0-9]|3[0-1])\./)) ||
+        hostname === "localhost" ||
+        hostname === "127.0.0.1";
+
     let apiOrigin;
     let fastApiOrigin;
     let analyzerOrigin;
+    let ragChatOrigin;
 
     if (window.location.protocol === "file:") {
         apiOrigin = "http://127.0.0.1:8800";
         fastApiOrigin = "http://127.0.0.1:5501";
         analyzerOrigin = "http://127.0.0.1:5503";
-    } else if (window.location.port === "8800" || window.location.port === "5503" || window.location.port === "5501" || hostname.match(/^192\.168\./) || hostname.match(/^10\./) || hostname.match(/^172\.(1[6-9]|2[0-9]|3[0-1])\./) || hostname === "localhost" || hostname === "127.0.0.1") {
+        ragChatOrigin = "http://127.0.0.1:8000";
+    } else if (isLocalHost) {
         apiOrigin = `${protocol}//${serverHost}:8800`;
         fastApiOrigin = `${protocol}//${serverHost}:5501`;
         analyzerOrigin = `${protocol}//${serverHost}:5503`;
+        ragChatOrigin = `${protocol}//${serverHost}:8000`;
     } else {
         const fallbackOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "https://hacker-drab-mu.vercel.app";
         apiOrigin = fallbackOrigin;
         fastApiOrigin = fallbackOrigin;
         analyzerOrigin = fallbackOrigin;
+        ragChatOrigin = RAILWAY_BACKEND_URL;
     }
 
     window.AUTOHIRE_API_ORIGIN = apiOrigin;
     window.AUTOHIRE_FASTAPI_ORIGIN = fastApiOrigin;
     window.AUTOHIRE_ANALYZER_ORIGIN = analyzerOrigin;
+    window.AUTOHIRE_RAILWAY_ORIGIN = RAILWAY_BACKEND_URL;
+    window.AUTOHIRE_RAG_CHAT_ORIGIN = ragChatOrigin;
     window.AUTOHIRE_API_URL = `${apiOrigin}/api/auth`;
 
     // 1. PWA Service Worker & Install Prompt Event Listener
@@ -90,7 +106,7 @@
     if ("caches" in window) {
         caches.keys().then((keys) => {
             keys.forEach((key) => {
-                if (key !== 'autohire-pwa-v5') {
+                if (key !== 'autohire-pwa-v6') {
                     caches.delete(key);
                 }
             });

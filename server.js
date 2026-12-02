@@ -122,6 +122,7 @@ function startAnalyzerBackend() {
 
 const jobsHost = process.env.JOBS_BACKEND_HOST || "127.0.0.1";
 const jobsBackendPort = process.env.JOBS_BACKEND_PORT || "5501";
+const RAILWAY_BACKEND_URL = (process.env.RAILWAY_BACKEND_URL || "https://hacker-production-c3c633b9.up.railway.app").replace(/\/+$/, "");
 
 function startJobsBackend() {
     freePortIfInUse(jobsBackendPort);
@@ -168,7 +169,10 @@ app.use(express.static(__dirname));
 
 
 app.get("/health", (req, res) => {
-    res.json({ status: "ok" });
+    res.json({
+        status: "ok",
+        railwayBackendUrl: RAILWAY_BACKEND_URL
+    });
 });
 
 // Helper for standalone Express job searching
@@ -618,6 +622,41 @@ app.get("/api/jobs", async (req, res) => {
         console.error("[Jobs API Error]:", error);
         return res.status(500).json({ success: false, error: "Failed to retrieve opportunities." });
     }
+});
+
+// Proxy RAG Chat Requests (/api/chat -> Local main.py :8000 or Railway FastAPI Backend)
+app.post("/api/chat", express.json(), async (req, res) => {
+    const payload = req.body || {};
+    const targets = isVercelRuntime()
+        ? [`${RAILWAY_BACKEND_URL}/api/chat`]
+        : [
+            `http://127.0.0.1:${process.env.RAG_CHAT_PORT || "8000"}/api/chat`,
+            `${RAILWAY_BACKEND_URL}/api/chat`
+        ];
+
+    for (const targetUrl of targets) {
+        try {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 8000);
+            const upstream = await fetch(targetUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+                signal: controller.signal
+            });
+            clearTimeout(timeoutId);
+            if (upstream.ok) {
+                return res.json(await upstream.json());
+            }
+        } catch (_) {
+            // Try next RAG chat backend target
+        }
+    }
+
+    return res.status(502).json({
+        status: "error",
+        message: "RAG chat backend is temporarily unreachable."
+    });
 });
 
 // Resume Analysis Endpoint (/api/rag/analyze & /api/analyzer & /analyzer)

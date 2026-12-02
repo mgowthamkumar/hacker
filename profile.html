@@ -825,10 +825,12 @@
             formData.append("file", file);
 
             let parsedResult = null;
+            const railwayOrigin = window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app";
             const candidateUrls = [
                 `${window.AUTOHIRE_FASTAPI_ORIGIN || "http://127.0.0.1:5501"}/api/resume/parse-autofill`,
                 `${window.AUTOHIRE_ANALYZER_ORIGIN || "http://127.0.0.1:5503"}/api/resume/parse-autofill`,
-                `${window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800"}/api/resume/parse-autofill`
+                `${window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800"}/api/resume/parse-autofill`,
+                `${railwayOrigin}/api/resume/parse-autofill`
             ];
 
             for (const url of candidateUrls) {

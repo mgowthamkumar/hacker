@@ -1993,13 +1993,16 @@
 
             const targetSkills = companySkillsInput.value.trim();
             const apiOrigin = window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800";
+            const railwayOrigin = window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app";
             const originsToTry = [
                 `${apiOrigin}/api/rag/analyze`,
                 `${apiOrigin}/api/analyzer`,
                 "http://127.0.0.1:8800/api/rag/analyze",
                 "http://127.0.0.1:8800/api/analyzer",
                 "http://127.0.0.1:5503/analyzer",
-                "http://127.0.0.1:5503/api/rag/analyze"
+                "http://127.0.0.1:5503/api/rag/analyze",
+                `${railwayOrigin}/analyzer`,
+                `${railwayOrigin}/api/rag/analyze`
             ];
 
             let analyzedData = null;
@@ -2653,10 +2656,12 @@
 
             try {
                 const apiOrigin = window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800";
+                const railwayOrigin = window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app";
                 const endpoints = [
                     `${apiOrigin}/api/courses/audit-custom`,
                     "http://127.0.0.1:8800/api/courses/audit-custom",
-                    "http://127.0.0.1:5503/api/courses/audit-custom"
+                    "http://127.0.0.1:5503/api/courses/audit-custom",
+                    `${railwayOrigin}/api/courses/audit-custom`
                 ];
 
                 let auditData = null;

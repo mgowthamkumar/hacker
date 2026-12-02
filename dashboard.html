@@ -1381,11 +1381,13 @@
             const query = searchInput ? searchInput.value.trim() : "";
 
             const apiOrigin = window.AUTOHIRE_API_ORIGIN || "http://127.0.0.1:8800";
+            const railwayOrigin = window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app";
             const origins = [
                 `${apiOrigin}/api/jobs`,
                 "http://127.0.0.1:8800/api/jobs",
                 "http://127.0.0.1:5503/api/jobs",
-                "http://127.0.0.1:5501/api/jobs"
+                "http://127.0.0.1:5501/api/jobs",
+                `${railwayOrigin}/api/jobs`
             ];
 
             let fetchedData = null;
