@@ -88,11 +88,15 @@ async def submit_registration(
     mobileNumber: str = Form(...),
     userType: str = Form(...),
     dob: str = Form(...),
+    location: Optional[str] = Form(""),
     password: Optional[str] = Form(""),
     preferredDomain: str = Form("Not Specified"),
     experienceLevel: str = Form("Not Specified"),
+    skills: Optional[str] = Form(""),
     githubProfile: str = Form("Not Provided"),
     linkedinProfile: str = Form("Not Provided"),
+    certificationDetails: Optional[str] = Form(""),
+    leetcodeProfile: Optional[str] = Form(""),
     resumeFile: Optional[UploadFile] = File(None)
 ):
     try:
@@ -173,11 +177,15 @@ async def submit_registration(
                     "emailAddress": clean_email,
                     "mobileNumber": mobileNumber,
                     "dob": resolved_dob,
+                    "location": location or "",
                     "userType": userType,
                     "preferredDomain": preferredDomain,
                     "experienceLevel": experienceLevel,
+                    "skills": skills or "",
                     "githubProfile": githubProfile,
-                    "linkedinProfile": linkedinProfile
+                    "linkedinProfile": linkedinProfile,
+                    "certificationDetails": certificationDetails or "",
+                    "leetcodeProfile": leetcodeProfile or ""
                 }
             }
             if idx >= 0:

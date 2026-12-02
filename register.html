@@ -249,7 +249,7 @@
             letter-spacing: .01em;
         }
 
-        input[type="text"], input[type="email"], input[type="tel"], input[type="date"], input[type="password"], select {
+        input[type="text"], input[type="email"], input[type="tel"], input[type="date"], input[type="password"], input[type="url"], select, textarea {
             width: 100%;
             padding: 16px 20px;
             background: rgba(255, 255, 255, 0.05);
@@ -262,11 +262,31 @@
             appearance: none;
             -webkit-appearance: none;
         }
-        input::placeholder { color: rgba(255, 255, 255, 0.35); }
-        input:focus, select:focus {
+        input::placeholder, textarea::placeholder { color: rgba(255, 255, 255, 0.35); }
+        input:focus, select:focus, textarea:focus {
             border-color: var(--primary);
             background: rgba(255, 255, 255, 0.08);
             box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25);
+        }
+        input:user-invalid, select:user-invalid, textarea:user-invalid {
+            border-color: #ef4444;
+        }
+        .skills-preview-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 10px;
+        }
+        .skill-preview-chip {
+            display: inline-flex;
+            align-items: center;
+            padding: 4px 11px;
+            border-radius: 999px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            background: rgba(56, 189, 248, 0.14);
+            border: 1px solid rgba(56, 189, 248, 0.35);
+            color: #7dd3fc;
         }
 
         /* Select Arrow */
@@ -893,6 +913,10 @@
                             <input type="date" id="dob" name="dob" autocomplete="bday" required>
                         </div>
                     </div>
+                    <div class="form-group">
+                        <label for="location">Location</label>
+                        <input type="text" id="location" name="location" autocomplete="address-level2" placeholder="City, State / Country (e.g., Tiruppur, Tamil Nadu)">
+                    </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="accountPassword">Create Password</label>
@@ -956,9 +980,19 @@
                     </div>
                 </div>
 
-                <!-- 4. Online Presence & Verification (GitHub & LinkedIn) -->
+                <!-- 4. Technical Skills Section (Below Career Preferences) -->
+                <div class="form-section" id="technicalSkillsSection">
+                    <div class="form-section-title">Technical Skills</div>
+                    <div class="form-group">
+                        <label for="technicalSkills">Skills, Languages, Frameworks &amp; Tools</label>
+                        <input type="text" id="technicalSkills" name="skills" placeholder="e.g., Python, HTML / CSS / JavaScript, FastAPI, Machine Learning, ChromaDB">
+                        <div class="skills-preview-chips" id="technicalSkillsPreview" aria-live="polite"></div>
+                    </div>
+                </div>
+
+                <!-- 5. Online Presence, Certifications & Coding Profiles -->
                 <div class="form-section">
-                    <div class="form-section-title">Online Presence &amp; Verification</div>
+                    <div class="form-section-title">Online Presence, Certifications &amp; Verification</div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="githubProfile">GitHub Profile / Username</label>
@@ -981,9 +1015,19 @@
                             <div id="linkedinLinkContainer"></div>
                         </div>
                     </div>
+                    <div class="form-row" style="margin-top:20px;">
+                        <div class="form-group">
+                            <label for="leetcodeProfile">LeetCode Profile / Username (Optional)</label>
+                            <input type="text" id="leetcodeProfile" name="leetcodeProfile" placeholder="https://leetcode.com/u/username (auto-filled if found in resume)">
+                        </div>
+                        <div class="form-group">
+                            <label for="certificationDetails">Certification Details (Optional)</label>
+                            <textarea id="certificationDetails" name="certificationDetails" rows="2" placeholder="Comma-separated certifications extracted from your resume or entered manually"></textarea>
+                        </div>
+                    </div>
                 </div>
 
-                <!-- 5. Featured Projects Selection (from GitHub) -->
+                <!-- 6. Featured Projects Selection (from GitHub) -->
                 <div class="form-section repos-container" id="reposSection">
                     <div class="repos-header">
                         <div class="form-section-title" style="margin-bottom:0;">Featured Projects from GitHub</div>
@@ -1444,6 +1488,17 @@
             setTimeout(() => el.classList.remove("field-auto-populated"), 2500);
         }
 
+        function renderTechnicalSkillChips() {
+            const inputEl = document.getElementById("technicalSkills");
+            const previewEl = document.getElementById("technicalSkillsPreview");
+            if (!inputEl || !previewEl) return;
+            const list = String(inputEl.value || "").split(",").map(s => s.trim()).filter(Boolean);
+            previewEl.innerHTML = list.slice(0, 24).map(s => `<span class="skill-preview-chip">${s.replace(/</g, "&lt;")}</span>`).join("");
+        }
+
+        const techSkillsEl = document.getElementById("technicalSkills");
+        if (techSkillsEl) techSkillsEl.addEventListener("input", renderTechnicalSkillChips);
+
         let latestParsedResumeMeta = null;
         const resumeReviewCtrl = window.AutoHireResumeReview.createReviewController({
             container: "#resumeReviewContainer",
@@ -1452,14 +1507,24 @@
                 emailAddress: "emailAddress",
                 mobileNumber: "mobileNumber",
                 dob: "dob",
+                location: "location",
                 userType: "userType",
                 experienceLevel: "experienceLevel",
                 preferredDomain: "preferredDomain",
+                skills: "technicalSkills",
                 githubProfile: "githubProfile",
-                linkedinProfile: "linkedinProfile"
+                linkedinProfile: "linkedinProfile",
+                leetcodeProfile: "leetcodeProfile",
+                certificationDetails: "certificationDetails"
+            },
+            onRetry: () => {
+                if (resumeFileInput.files && resumeFileInput.files[0]) {
+                    handleResumeProcessing(resumeFileInput.files[0]);
+                }
             },
             onApplied: (mergeSummary, fullParsed) => {
                 latestParsedResumeMeta = fullParsed;
+                renderTechnicalSkillChips();
                 if (mergeSummary.applied && mergeSummary.applied.githubProfile) {
                     verifyGitHubAccount();
                 }
@@ -1555,6 +1620,16 @@
                     if (cand.dob ? cand.dob.auto_prefill : Boolean(d.dob)) {
                         autoFillInput("dob", d.dob);
                     }
+                    if (cand.location ? cand.location.auto_prefill : Boolean(d.location)) {
+                        autoFillInput("location", d.location);
+                    }
+                    if (d.skills) {
+                        autoFillInput("technicalSkills", d.skills);
+                        renderTechnicalSkillChips();
+                    }
+                    if (d.certificationDetails) {
+                        autoFillInput("certificationDetails", d.certificationDetails);
+                    }
 
                     // CRITICAL: Explicitly NEVER auto-fill password and confirm password!
                     const accountPasswordInput = document.getElementById("accountPassword");
@@ -1629,6 +1704,12 @@
                             liFilled = true;
                         }
                     }
+                    if ((cand.leetcode ? cand.leetcode.auto_prefill : Boolean(d.leetcodeProfile)) && d.leetcodeProfile) {
+                        const lcEl = document.getElementById("leetcodeProfile");
+                        if (lcEl && !lcEl.value.trim()) {
+                            autoFillInput("leetcodeProfile", d.leetcodeProfile);
+                        }
+                    }
                     if (ghFilled) verifyGitHubAccount();
                     if (liFilled) verifyLinkedInAccount();
                 }
@@ -1650,6 +1731,19 @@
         }
 
         async function clientSideParseResume(file) {
+            const ext = (file.name || "").split(".").pop().toLowerCase();
+            if (ext === "pdf" || ext === "docx" || ext === "doc") {
+                return {
+                    success: false,
+                    allow_autofill: false,
+                    document_type: "other",
+                    classification_evidence: ["Backend PDF/DOCX extraction service is unreachable from browser."],
+                    document_type_evidence: "Could not reach Python/Node PDF extractor to decode binary file layout.",
+                    warning_message: "PDF/DOCX parsing requires the local AutoHire backend server to be running. Start the backend server and click Retry Extraction, or enter your profile details manually below.",
+                    candidate: {},
+                    data: {}
+                };
+            }
             const text = await new Promise((resolve) => {
                 const reader = new FileReader();
                 reader.onload = (e) => resolve(e.target.result || "");
@@ -1664,6 +1758,20 @@
 
         // 4. Pre-populate existing profile data if available
         document.addEventListener("DOMContentLoaded", () => {
+            document.querySelectorAll("input, select, textarea").forEach((el) => {
+                if (!el.hasAttribute("aria-invalid")) el.setAttribute("aria-invalid", "false");
+            });
+            document.addEventListener("blur", (e) => {
+                if (e.target.matches && e.target.matches("input, select, textarea")) {
+                    e.target.setAttribute("aria-invalid", e.target.matches(":user-invalid") ? "true" : "false");
+                }
+            }, true);
+            document.addEventListener("input", (e) => {
+                if (e.target.hasAttribute && e.target.hasAttribute("aria-invalid")) {
+                    e.target.setAttribute("aria-invalid", e.target.matches(":user-invalid") ? "true" : "false");
+                }
+            });
+
             const savedProfile = JSON.parse(localStorage.getItem("autoHireProfile") || localStorage.getItem("loggedInUser") || "null");
             const profile = savedProfile ? (savedProfile.profile || savedProfile) : null;
 
@@ -1672,9 +1780,16 @@
                 if (profile.emailAddress) document.getElementById("emailAddress").value = profile.emailAddress;
                 if (profile.mobileNumber) document.getElementById("mobileNumber").value = profile.mobileNumber;
                 if (profile.dob) document.getElementById("dob").value = profile.dob;
+                if (profile.location) document.getElementById("location").value = profile.location;
                 if (profile.userType) document.getElementById("userType").value = profile.userType;
                 if (profile.experienceLevel) document.getElementById("experienceLevel").value = profile.experienceLevel;
                 if (profile.preferredDomain) document.getElementById("preferredDomain").value = profile.preferredDomain;
+                if (profile.skills) {
+                    document.getElementById("technicalSkills").value = profile.skills;
+                    renderTechnicalSkillChips();
+                }
+                if (profile.certificationDetails) document.getElementById("certificationDetails").value = profile.certificationDetails;
+                if (profile.leetcodeProfile) document.getElementById("leetcodeProfile").value = profile.leetcodeProfile;
                 if (profile.githubProfile) {
                     document.getElementById("githubProfile").value = profile.githubProfile;
                     verifyGitHubAccount();
@@ -1719,9 +1834,13 @@
             const emailAddress = document.getElementById("emailAddress").value.trim().toLowerCase();
             const mobileNumber = document.getElementById("mobileNumber").value.trim();
             const dob = document.getElementById("dob").value;
+            const locationVal = document.getElementById("location").value.trim();
             const userType = document.getElementById("userType").value;
             const experienceLevel = document.getElementById("experienceLevel").value;
             const preferredDomain = document.getElementById("preferredDomain").value;
+            const technicalSkillsVal = document.getElementById("technicalSkills").value.trim();
+            const certificationDetailsVal = document.getElementById("certificationDetails").value.trim();
+            const leetcodeVal = document.getElementById("leetcodeProfile").value.trim();
             const githubVal = document.getElementById("githubProfile").value.trim();
             const linkedinVal = document.getElementById("linkedinProfile").value.trim();
 
@@ -1739,6 +1858,7 @@
                 emailAddress,
                 mobileNumber,
                 dob,
+                location: locationVal,
                 userType,
                 experienceLevel,
                 preferredDomain,
@@ -1746,9 +1866,11 @@
                 githubUsername,
                 linkedinProfile: canonicalLinkedinUrl,
                 linkedinUsername,
+                leetcodeProfile: leetcodeVal,
+                certificationDetails: certificationDetailsVal,
                 picture: userPicture,
                 projects: selectedProjects,
-                skills: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.data && latestParsedResumeMeta.data.skills) || "",
+                skills: technicalSkillsVal || (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.data && latestParsedResumeMeta.data.skills) || "",
                 education: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.education) || [],
                 experience: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.experience) || [],
                 certifications: (latestParsedResumeMeta && latestParsedResumeMeta.allow_autofill && latestParsedResumeMeta.certifications) || []
@@ -1759,6 +1881,10 @@
                 name: fullName,
                 email: emailAddress,
                 password,
+                location: locationVal,
+                skills: profileData.skills,
+                certificationDetails: certificationDetailsVal,
+                leetcodeProfile: leetcodeVal,
                 picture: userPicture,
                 githubProfile: canonicalGithubUrl,
                 githubUsername,

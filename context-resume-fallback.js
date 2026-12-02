@@ -73,6 +73,15 @@
         ["Artificial Intelligence", /\bartificial\s+intelligence\b/i],
         ["Pandas", /\bpandas\b/i],
         ["NumPy", /\bnumpy\b/i],
+        ["Large Language Models", /\blarge\s+language\s+models?\b|\bllms?\b/i],
+        ["JSON", /\bjson\b/i],
+        ["ChromaDB", /\bchromadb\b|\bchroma\s*db\b/i],
+        ["REST APIs", /\brest(?:ful)?\s*apis?\b/i],
+        ["VS Code", /\bvs\s*code\b|\bvisual\s+studio\s+code\b|\bvscode\b/i],
+        ["GitHub", /\bgithub\b/i],
+        ["Google Colab", /\bgoogle\s+colab\b|\bcolab\b/i],
+        ["Microsoft Excel", /\b(?:microsoft|ms)\s+excel\b/i],
+        ["Database Management", /\bdatabase\s+management(?:\s+systems?)?\b|\bdbms\b/i],
         ["Figma", /\bfigma\b/i],
         ["Power BI", /\bpower\s*bi\b/i],
         ["Tableau", /\btableau\b/i]
@@ -87,15 +96,28 @@
             .filter(Boolean);
     }
 
+    function collapseSpacedHeading(line) {
+        const clean = line.replace(/^[\W_]+|[\W_]+$/g, "").trim();
+        const toks = clean.split(/\s+/);
+        if (toks.length >= 5 && toks.filter(t => t.length === 1 && /[A-Za-z]/.test(t)).length >= Math.floor(toks.length * 0.8)) {
+            return toks.join("");
+        }
+        return line;
+    }
+
     function detectSection(line, idx, total) {
-        const clean = line.replace(/^[-=_*#|]+|[-=_*#|]+$/g, "").trim();
-        if (/^(?:personal\s+details|personal\s+information|contact\s+information|contact\s+details|contact\s+info)\s*:?$/i.test(clean)) return ["contact", "Contact Information"];
-        if (/^(?:career\s+objective|objective|professional\s+summary|profile\s+summary|summary|about\s+me)\s*:?$/i.test(clean)) return ["summary", "Summary / Objective"];
-        if (/^(?:education|academic\s+background|academic\s+qualifications|qualifications?)\s*:?$/i.test(clean)) return ["education", "Education"];
+        const clean = collapseSpacedHeading(line.replace(/^[-=_*#|•·▪●]+|[-=_*#|]+$/g, "").trim());
+        if (/^(?:personal\s+details|personal\s+information|contact\s+information|contact\s+details|contact\s+info|contact|online\s+profiles?)\s*:?$/i.test(clean)) return ["contact", "Contact Information"];
+        if (/^(?:profile|profile\s+summary|career\s+objective|objective|professional\s+summary|career\s+summary|summary|about\s+me|about)\s*:?$/i.test(clean)) return ["summary", "Summary / Objective"];
+        if (/^(?:education|academic\s+background|academic\s+qualifications|educational\s+qualifications|qualifications?)\s*:?$/i.test(clean)) return ["education", "Education"];
         if (/^(?:work\s+experience|professional\s+experience|employment\s+history|work\s+history|experience|internships?)\s*:?$/i.test(clean)) return ["experience", "Work Experience"];
         if (/^(?:projects|key\s+projects|academic\s+projects|personal\s+projects|featured\s+projects)\s*:?$/i.test(clean)) return ["projects", "Projects"];
-        if (/^(?:technical\s+skills|skills|core\s+competencies|key\s+skills|tech\s+stack)\s*:?$/i.test(clean)) return ["skills", "Technical Skills"];
+        if (/^(?:technical\s+skills|tech\s+skills|skills|core\s+competencies|key\s+skills|tech\s+stack|tools\s*&\s*technologies)\s*:?$/i.test(clean)) return ["skills", "Technical Skills"];
+        if (/^(?:soft\s+skills|interpersonal\s+skills)\s*:?$/i.test(clean)) return ["soft_skills", "Soft Skills"];
         if (/^(?:certifications?|certificates?)\s*:?$/i.test(clean)) return ["certifications", "Certifications"];
+        if (/^(?:achievements?|awards?\s*&\s*honors?|honors?)\s*:?$/i.test(clean)) return ["achievements", "Achievements"];
+        if (/^(?:languages?|known\s+languages?)\s*:?$/i.test(clean)) return ["languages", "Languages"];
+        if (/^(?:hobbies\s*(?:\/|&)?\s*interests?|hobbies|interests)\s*:?$/i.test(clean)) return ["interests", "Hobbies & Interests"];
         if (/^(?:references?|referees?)\s*:?$/i.test(clean)) return ["references", "References"];
         if (/^(?:job\s+description|recruiter\s+contact|application\s+details|position\s+details)\s*:?$/i.test(clean)) return ["job_posting", "Job Application / Posting"];
         if (idx >= Math.floor(total * 0.6) && SIGNATURE_CUE_RE.test(clean)) return ["signature", "Signature"];
@@ -123,12 +145,14 @@
         }
         const hasSalutation = lines.slice(0, 12).some(l => SALUTATION_RE.test(l));
         const clPhrases = ["i am writing to apply", "i am writing to express", "enclosed is my resume", "attached is my resume", "look forward to hearing from you", "thank you for your time and consideration", "cover letter"].filter(p => lower.includes(p));
-        const coreResumeCount = ["education", "experience", "projects", "skills", "certifications"].filter(s => sectionTypes.has(s)).length;
+        const allResumeSecs = ["education", "experience", "projects", "skills", "certifications", "contact", "summary", "soft_skills", "achievements", "languages", "interests"].filter(s => sectionTypes.has(s));
+        const coreResumeCount = allResumeSecs.length;
 
         if ((hasSalutation && (clPhrases.length > 0 || lines.slice(-10).some(l => SIGNATURE_CUE_RE.test(l))) && coreResumeCount <= 1) || (clPhrases.length >= 2 && coreResumeCount <= 1)) {
             return {
                 document_type: "cover_letter",
                 allow_autofill: false,
+                classification_evidence: ["Detected correspondence salutation/phrases without multi-section resume structure."],
                 evidence: "Document has letter salutation/prose and lacks structured multi-section resume layout."
             };
         }
@@ -138,24 +162,33 @@
             return {
                 document_type: "job_application",
                 allow_autofill: false,
+                classification_evidence: [`Job posting cues detected (${jaPhrases.slice(0, 2).join(", ")}).`],
                 evidence: `Classified as job application/posting (${jaPhrases.slice(0, 2).join(", ")}).`
             };
         }
 
-        const hasContact = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(rawText) || /(?:linkedin\.com|github\.com)/i.test(rawText);
-        const hasTechOrDegree = /\b(?:b\.?tech|b\.?e|m\.?tech|b\.?sc|m\.?sc|bca|mca|mba|cgpa|python|java|react|sql|machine learning|software engineer|developer|intern)\b/i.test(rawText);
-        if (coreResumeCount >= 2 || (coreResumeCount >= 1 && hasTechOrDegree) || (sectionTypes.has("summary") && hasContact && hasTechOrDegree)) {
+        const hasContact = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(rawText) || /(?:linkedin\.com|github\.com|leetcode\.com)/i.test(rawText);
+        const hasTechOrDegree = /\b(?:b\.?tech|b\.?e|m\.?tech|b\.?sc|m\.?sc|bachelor|master|bca|mca|mba|cgpa|python|java|react|sql|machine learning|software engineer|developer|intern)\b/i.test(rawText);
+        if (coreResumeCount >= 2 || (coreResumeCount >= 1 && hasTechOrDegree) || (hasContact && hasTechOrDegree)) {
             const isCv = /\bcurriculum\s+vitae\b/i.test(rawText) || /^\s*c\.?\s*v\.?\s*$/im.test(rawText);
+            const evBullets = [];
+            if (sectionTypes.has("contact") || hasContact) evBullets.push("Contact details detected.");
+            if (sectionTypes.has("education")) evBullets.push("Education section detected.");
+            if (sectionTypes.has("skills") || hasTechOrDegree) evBullets.push("Technical skills detected.");
+            if (sectionTypes.has("projects")) evBullets.push("Project section detected.");
+            if (sectionTypes.has("experience")) evBullets.push("Work experience section detected.");
             return {
                 document_type: isCv ? "cv" : "resume",
                 allow_autofill: true,
-                evidence: `Classified as ${isCv ? "CV" : "resume"} based on structured sections.`
+                classification_evidence: evBullets,
+                evidence: `Classified as ${isCv ? "CV" : "resume"} based on multi-signal sections (${allResumeSecs.join(", ") || "contact/skills"}).`
             };
         }
 
         return {
             document_type: hasSalutation ? "cover_letter" : "other",
             allow_autofill: false,
+            classification_evidence: ["Document lacks recognizable resume or CV sections."],
             evidence: "Document lacks recognizable resume or CV sections."
         };
     }
@@ -223,12 +256,17 @@
         let locField = emptyField("location", allow ? "missing" : "blocked_non_resume");
         let liField = emptyField("linkedin_profile", allow ? "missing" : "blocked_non_resume");
         let ghField = emptyField("github_profile", allow ? "missing" : "blocked_non_resume");
+        let lcField = emptyField("leetcode_profile", allow ? "missing" : "blocked_non_resume");
 
         const skillsOut = [];
         const eduOut = [];
         const expOut = [];
         const projOut = [];
         const certOut = [];
+        const softSkillsOut = [];
+        const achievementsOut = [];
+        const languagesOut = [];
+        const interestsOut = [];
 
         if (allow) {
             // 1. Name candidates
@@ -364,7 +402,21 @@
                 phoneField = { ...emptyField("candidate_phone", "ambiguous", "Multiple candidate phone numbers found."), confidence: 0.45, confidence_level: "medium", candidates: phoneCands };
             }
 
-            // 4. GitHub, LinkedIn, DOB
+            // 4. Location, GitHub, LinkedIn, LeetCode, DOB
+            for (const item of tagged) {
+                if (item.sectionType !== "header" && item.sectionType !== "contact") continue;
+                if (item.isHeading) continue;
+                const locLbl = item.line.match(/\b(?:location|address|city)\b\s*[:\-]\s*([^|\n]+)/i);
+                if (locLbl) {
+                    locField = { value: locLbl[1].trim().replace(/[.,;]+$/, ""), field_category: "location", evidence: `Labeled location: '${item.line}'`, source_section: item.sectionName, confidence: 0.92, confidence_level: "high", status: "verified", auto_prefill: true, validation_checks: [], candidates: [] };
+                    break;
+                }
+                const cleanLoc = item.line.replace(/^[•\-*\s]+/, "").replace(/[.,;]+$/, "");
+                if (!cleanLoc.includes("@") && !/\d{5,}/.test(cleanLoc) && /^[A-Z][A-Za-z.\s]{1,28},\s*[A-Z][A-Za-z.\s]{2,32}$/.test(cleanLoc) && !ORG_OR_EDU_HINTS.test(cleanLoc)) {
+                    locField = { value: cleanLoc, field_category: "location", evidence: `City, State in ${item.sectionName}: '${item.line}'`, source_section: item.sectionName, confidence: 0.90, confidence_level: "high", status: "verified", auto_prefill: true, validation_checks: [], candidates: [] };
+                    break;
+                }
+            }
             const dobM = rawText.match(/\b(?:date\s+of\s+birth|dob|birth\s*date)\b\s*[:\-]\s*(\d{4}-\d{2}-\d{2}|\d{2}\/\d{2}\/\d{4}|[A-Za-z]+ \d{1,2},? \d{4})/i);
             if (dobM) {
                 dobField = { value: dobM[1].trim(), field_category: "date_of_birth", evidence: `Labeled DOB: '${dobM[0]}'`, source_section: "Contact Information", confidence: 0.95, confidence_level: "high", status: "verified", auto_prefill: true, validation_checks: [], candidates: [] };
@@ -377,15 +429,20 @@
             if (liM && !/\/company\//i.test(liM[0])) {
                 liField = { value: `https://www.linkedin.com/in/${liM[1]}`, field_category: "linkedin_profile", evidence: `LinkedIn URL/handle: '${liM[0]}'`, source_section: "Contact Information", confidence: 0.92, confidence_level: "high", status: "verified", auto_prefill: true, validation_checks: [], candidates: [] };
             }
+            const lcM = rawText.match(/(?:https?:\/\/)?(?:www\.)?leetcode\.com\/(?:u\/)?([a-zA-Z0-9_.-]{2,40})/i) || rawText.match(/\bleetcode\b\s*[:\-]\s*(?:u\/|@)?([a-zA-Z0-9_.-]{2,40})/i);
+            if (lcM && !/^(?:problemset|problems|explore|contest|discuss)$/i.test(lcM[1])) {
+                lcField = { value: `https://leetcode.com/u/${lcM[1]}`, field_category: "leetcode_profile", evidence: `LeetCode profile: '${lcM[0]}'`, source_section: "Contact Information", confidence: 0.92, confidence_level: "high", status: "verified", auto_prefill: true, validation_checks: [], candidates: [] };
+            }
 
-            // 5. Skills, Education, Experience, Projects
+            // 5. Skills, Education, Experience, Projects, Certifications, Soft Skills, Achievements, Languages, Interests
             const seenSk = new Set();
             for (const item of tagged) {
-                if (!["skills", "projects", "experience", "summary"].includes(item.sectionType)) continue;
-                for (const [label, regex] of TECH_SKILLS) {
-                    if (!seenSk.has(label) && regex.test(item.line)) {
-                        seenSk.add(label);
-                        skillsOut.push({ name: label, category: "Technical Skill", source_section: item.sectionName, evidence: `Found in ${item.sectionName}: '${item.line.slice(0, 120)}'`, confidence: 0.9, confidence_level: "high", status: "verified" });
+                if (["skills", "projects", "experience", "summary"].includes(item.sectionType)) {
+                    for (const [label, regex] of TECH_SKILLS) {
+                        if (!seenSk.has(label) && regex.test(item.line)) {
+                            seenSk.add(label);
+                            skillsOut.push({ name: label, category: "Technical Skill", source_section: item.sectionName, evidence: `Found in ${item.sectionName}: '${item.line.slice(0, 120)}'`, confidence: 0.9, confidence_level: "high", status: "verified" });
+                        }
                     }
                 }
                 if (item.sectionType === "education" && !item.isHeading) {
@@ -394,6 +451,18 @@
                     expOut.push({ organization: null, job_title: item.line, employment_period: null, responsibilities: [], raw_text: item.line, source_section: item.sectionName, evidence: item.line, confidence: 0.7, confidence_level: "medium", status: "needs_verification" });
                 } else if (item.sectionType === "projects" && !item.isHeading) {
                     projOut.push({ title: item.line.split(":")[0].slice(0, 80), description: item.line, tech_stack: [], url: (item.line.match(/https?:\/\/[^\s]+/) || [])[0] || null, source_section: item.sectionName, evidence: item.line, confidence: 0.85, confidence_level: "high", status: "verified" });
+                } else if (item.sectionType === "certifications" && !item.isHeading) {
+                    const cleanC = item.line.replace(/^[•\-*\s]+/, "").trim();
+                    if (cleanC) certOut.push({ name: cleanC, issuer: null, year: (cleanC.match(/\b(?:19|20)\d{2}\b/) || [])[0] || null, source_section: item.sectionName, evidence: cleanC, confidence: 0.9, confidence_level: "high", status: "verified" });
+                } else if (item.sectionType === "soft_skills" && !item.isHeading) {
+                    item.line.split(/[,|•]/).map(s => s.replace(/^[•\-*\s]+/, "").trim()).filter(Boolean).forEach(s => softSkillsOut.push(s));
+                } else if (item.sectionType === "achievements" && !item.isHeading) {
+                    const cleanA = item.line.replace(/^[•\-*\s]+/, "").trim();
+                    if (cleanA) achievementsOut.push(cleanA);
+                } else if (item.sectionType === "languages" && !item.isHeading) {
+                    item.line.split(/[,|•]/).map(s => s.replace(/^[•\-*\s]+/, "").trim()).filter(Boolean).forEach(s => languagesOut.push(s));
+                } else if (item.sectionType === "interests" && !item.isHeading) {
+                    item.line.split(/[,|•]/).map(s => s.replace(/^[•\-*\s]+/, "").trim()).filter(Boolean).forEach(s => interestsOut.push(s));
                 }
             }
         }
@@ -449,6 +518,8 @@
             warning_message: allow ? null : `Automatic profile filling is disabled: document classified as '${docClass.document_type}'. ${docClass.evidence}`,
             document_type: docClass.document_type,
             allow_autofill: allow,
+            classification_status: allow ? "verified" : "non_resume",
+            classification_evidence: docClass.classification_evidence || [],
             document_type_evidence: docClass.evidence,
             document_type_confidence: 0.85,
             candidate: {
@@ -458,13 +529,18 @@
                 dob: dobField,
                 location: locField,
                 linkedin: liField,
-                github: ghField
+                github: ghField,
+                leetcode: lcField
             },
             education: eduOut,
             skills: skillsOut,
+            soft_skills: softSkillsOut,
             experience: expOut,
             projects: projOut,
             certifications: certOut,
+            achievements: achievementsOut,
+            languages: languagesOut,
+            interests: interestsOut,
             missing_fields: missingFields,
             excluded_entities: excludedEntities,
             telemetry: {
@@ -487,7 +563,13 @@
                 preferredDomain,
                 githubProfile: (allow && ghField.auto_prefill && ghField.value) ? ghField.value : "",
                 linkedinProfile: (allow && liField.auto_prefill && liField.value) ? liField.value : "",
+                leetcodeProfile: (allow && lcField.auto_prefill && lcField.value) ? lcField.value : "",
                 skills: allow ? skillsOut.map(s => s.name).join(", ") : "",
+                certificationDetails: allow ? certOut.map(c => c.name).join(", ") : "",
+                softSkills: softSkillsOut,
+                achievements: achievementsOut,
+                languages: languagesOut,
+                interests: interestsOut,
                 education: eduOut,
                 experience: expOut,
                 projects: projOut,

@@ -6,10 +6,12 @@ from typing import Any, Dict, List, Optional, Set
 from .document_extractor import (
     DocumentStructure,
     analyze_document_structure,
+    extract_document_with_layout,
     extract_text_and_tables_from_bytes,
 )
 from .llm_resolver import resolve_with_optional_llm
 from .nlp_analyzer import (
+    extract_additional_sections_contextual,
     extract_candidate_email_contextual,
     extract_candidate_name_contextual,
     extract_candidate_phone_contextual,
@@ -96,9 +98,21 @@ class ContextAwareResumeParser:
         extra_text: str = "",
         enable_llm: bool = True,
     ) -> StructuredResumeParseResult:
-        extracted_text, tables = extract_text_and_tables_from_bytes(file_bytes, filename=filename)
+        layout = extract_document_with_layout(file_bytes, filename=filename)
+        extracted_text = layout["text"]
         combined = "\n".join(part for part in [extracted_text, (extra_text or "").strip()] if part).strip()
-        return self.parse_text(combined, filename=filename, extra_tables=tables, enable_llm=enable_llm)
+        # Preserve per-line layout metadata when extra_text didn't shift line count
+        line_meta = layout["line_meta"] if not (extra_text or "").strip() else None
+        return self.parse_text(
+            combined,
+            filename=filename,
+            extra_tables=layout["tables"],
+            enable_llm=enable_llm,
+            line_meta=line_meta,
+            column_count=layout["column_count"],
+            page_count=layout["page_count"],
+            extraction_method=layout["extraction_method"],
+        )
 
     def parse_text(
         self,
@@ -106,9 +120,20 @@ class ContextAwareResumeParser:
         filename: str = "resume.txt",
         extra_tables: Optional[List[List[List[str]]]] = None,
         enable_llm: bool = True,
+        line_meta: Optional[List[Dict[str, Any]]] = None,
+        column_count: int = 1,
+        page_count: int = 1,
+        extraction_method: str = "text",
     ) -> StructuredResumeParseResult:
         # Stage 1: Document Understanding & Segmentation
-        doc = analyze_document_structure(raw_text or "", filename=filename)
+        doc = analyze_document_structure(
+            raw_text or "",
+            filename=filename,
+            line_meta=line_meta,
+            column_count=column_count,
+            page_count=page_count,
+            extraction_method=extraction_method,
+        )
         if extra_tables:
             doc.tables = extra_tables + doc.tables
             doc.has_tables = bool(doc.tables)
@@ -121,7 +146,7 @@ class ContextAwareResumeParser:
             doc, candidate_name=full_name_field.value if isinstance(full_name_field.value, str) else None
         )
         phone_field, excluded_phones = extract_candidate_phone_contextual(doc)
-        dob_field, loc_field, li_field, gh_field = extract_dob_location_social(doc, ner_entities)
+        dob_field, loc_field, li_field, gh_field, lc_field = extract_dob_location_social(doc, ner_entities)
 
         education = extract_education_contextual(doc)
         edu_institutions: Set[str] = {
@@ -134,13 +159,16 @@ class ContextAwareResumeParser:
         skills, excluded_skills = extract_skills_contextual(doc)
         projects = extract_projects_contextual(doc, exp_orgs, edu_institutions)
         certifications = extract_certifications_contextual(doc)
+        extra_sections = extract_additional_sections_contextual(doc)
 
         excluded_all = excluded_names + excluded_emails + excluded_phones + excluded_skills
 
         baseline = StructuredResumeParseResult(
             document_type=doc.document_type,
             allow_autofill=doc.allow_autofill,
+            classification_status=doc.classification_status,
             document_type_evidence=doc.document_type_evidence,
+            classification_evidence=doc.classification_evidence,
             document_type_confidence=doc.document_type_confidence,
             candidate=StructuredCandidate(
                 full_name=full_name_field,
@@ -150,16 +178,24 @@ class ContextAwareResumeParser:
                 location=loc_field,
                 linkedin=li_field,
                 github=gh_field,
+                leetcode=lc_field,
             ),
             education=education,
             skills=skills,
+            soft_skills=extra_sections["soft_skills"],
             experience=experience,
             projects=projects,
             certifications=certifications,
+            achievements=extra_sections["achievements"],
+            languages=extra_sections["languages"],
+            interests=extra_sections["interests"],
             missing_fields=[],
             excluded_entities=excluded_all,
             document_structure={
                 "line_count": len(doc.lines),
+                "column_count": doc.column_count,
+                "page_count": doc.page_count,
+                "extraction_method": doc.extraction_method,
                 "sections": [
                     {
                         "section_type": s.section_type,
@@ -189,6 +225,7 @@ class ContextAwareResumeParser:
         resolved.candidate.location = _enforce_evidence_gate(resolved.candidate.location, doc)
         resolved.candidate.linkedin = _enforce_evidence_gate(resolved.candidate.linkedin, doc)
         resolved.candidate.github = _enforce_evidence_gate(resolved.candidate.github, doc)
+        resolved.candidate.leetcode = _enforce_evidence_gate(resolved.candidate.leetcode, doc)
 
         resolved.missing_fields = _compute_missing_fields(resolved)
         return resolved

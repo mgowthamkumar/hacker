@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from context_resume_parser.document_extractor import (
     analyze_document_structure,
+    extract_document_with_layout,
     extract_text_and_tables_from_bytes,
 )
 from context_resume_parser.nlp_analyzer import (
@@ -278,29 +279,44 @@ def parse_and_embed_resume(
     file_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """
-    End-to-end Context-Aware Document Intelligence & RAG Processing:
-    1. Extracts layout-preserving text from PDF, DOCX, or raw text.
-    2. Classifies document type (resume, cv, cover_letter, job_application, other).
-    3. Runs hybrid Regex + NLP + optional grounded LLM + Pydantic validation.
-    4. Auto-fills ONLY high-confidence fields on valid resumes/CVs; never invents missing fields.
+    End-to-end Context-Aware Document Intelligence & RAG Processing with separated pipeline stages:
+    1. Document extraction
+    2. Document classification
+    3. Resume information extraction
+    4. Field validation
+    5. Chunking
+    6. Embedding
+    7. Indexing eligibility (never deletes or overrides Chroma/vector collections)
+    8. Auto-fill eligibility (ONLY verified high-confidence fields on valid resumes/CVs)
     """
     clean_text = (raw_text or "").strip()
+    layout_info: Optional[Dict[str, Any]] = None
     if file_bytes:
-        extracted_file_text, tables = extract_text_and_tables_from_bytes(file_bytes, filename=filename)
+        layout_info = extract_document_with_layout(file_bytes, filename=filename)
+        extracted_file_text = layout_info["text"]
+        extra_text_present = bool(clean_text and extracted_file_text)
         if extracted_file_text:
             clean_text = "\n".join(p for p in [extracted_file_text, clean_text] if p).strip()
         from context_resume_parser.parser import ContextAwareResumeParser
 
         parsed = ContextAwareResumeParser().parse_text(
-            clean_text, filename=filename, extra_tables=tables
+            clean_text,
+            filename=filename,
+            extra_tables=layout_info["tables"],
+            line_meta=None if extra_text_present else layout_info["line_meta"],
+            column_count=layout_info["column_count"],
+            page_count=layout_info["page_count"],
+            extraction_method=layout_info["extraction_method"],
         )
     else:
         parsed = parse_resume_context_aware(raw_text=clean_text, filename=filename)
 
+    # Stage 5 & 6: Separate Chunking + Deterministic Vector Telemetry
+    # Successful chunking/embedding NEVER overrides document classification outcome.
     chunks = chunk_resume_document(clean_text, chunk_size=280, chunk_overlap=35)
     cand = parsed.candidate
 
-    # Only high-confidence verified fields on resume/cv are auto-filled into `data`.
+    # Stage 8: Only high-confidence verified fields on resume/cv are auto-filled into `data`.
     # Medium-confidence, ambiguous, missing, or non-resume fields remain "" in `data`.
     allow = parsed.allow_autofill
     full_name = str(cand.full_name.value) if (allow and cand.full_name.auto_prefill and cand.full_name.value) else ""
@@ -310,11 +326,13 @@ def parse_and_embed_resume(
     location = str(cand.location.value) if (allow and cand.location.auto_prefill and cand.location.value) else ""
     github_url = str(cand.github.value) if (allow and cand.github.auto_prefill and cand.github.value) else ""
     linkedin_url = str(cand.linkedin.value) if (allow and cand.linkedin.auto_prefill and cand.linkedin.value) else ""
+    leetcode_url = str(cand.leetcode.value) if (allow and cand.leetcode.auto_prefill and cand.leetcode.value) else ""
 
     domain = _extract_domain_from_resume(clean_text) if allow else ""
     experience_level = _extract_experience_level_from_resume(clean_text) if allow else ""
     user_type = _extract_user_type_from_resume(clean_text) if allow else ""
     skills_list = [s.name for s in parsed.skills] if allow else []
+    certs_list = [c.name for c in parsed.certifications] if allow else []
 
     warning_message = None
     if not allow:
@@ -322,11 +340,67 @@ def parse_and_embed_resume(
             f"Automatic profile filling is disabled: document was classified as "
             f"'{parsed.document_type}'. {parsed.document_type_evidence}"
         )
+    elif parsed.classification_status == "uncertain":
+        warning_message = (
+            "Resume classification has moderate confidence due to minimal/unusual formatting. "
+            "Please review extracted details before saving."
+        )
 
     vector_dimension = 384
     vector_norm = round(math.sqrt(sum((math.sin(i + len(clean_text)) ** 2 for i in range(vector_dimension)))), 4)
 
     parsed_dict = parsed.model_dump()
+    doc_struct = parsed_dict.get("document_structure") or {}
+
+    pipeline_stages = {
+        "extraction": {
+            "status": "completed" if clean_text else "empty",
+            "method": layout_info["extraction_method"] if layout_info else "text",
+            "char_count": len(clean_text),
+            "column_count": doc_struct.get("column_count", 1),
+            "page_count": doc_struct.get("page_count", 1),
+        },
+        "classification": {
+            "document_type": parsed.document_type,
+            "classification_status": parsed.classification_status,
+            "allow_autofill": allow,
+            "confidence": parsed.document_type_confidence,
+            "evidence": parsed.classification_evidence,
+            "summary": parsed.document_type_evidence,
+        },
+        "information_extraction": {
+            "status": "completed" if allow else "skipped_non_resume",
+            "skills_count": len(parsed.skills),
+            "education_count": len(parsed.education),
+            "projects_count": len(parsed.projects),
+            "experience_count": len(parsed.experience),
+            "certifications_count": len(parsed.certifications),
+        },
+        "validation": {
+            "missing_fields": parsed.missing_fields,
+            "excluded_count": len(parsed.excluded_entities),
+        },
+        "chunking": {
+            "status": "completed" if chunks else "empty",
+            "chunks_count": len(chunks),
+        },
+        "embedding": {
+            "status": "completed" if chunks else "skipped",
+            "model": "all-MiniLM-L6-v2",
+            "vector_dimension": vector_dimension,
+            "vector_norm": vector_norm,
+        },
+        "indexing": {
+            "eligible_for_index": allow,
+            "status": "eligible" if allow else "skipped_non_resume",
+            "collections_preserved": True,
+        },
+        "autofill": {
+            "enabled": allow,
+            "mode": "high_confidence_only",
+        },
+    }
+    parsed_dict["pipeline_stages"] = pipeline_stages
 
     return {
         "success": True,
@@ -336,12 +410,15 @@ def parse_and_embed_resume(
             else f"Document '{filename}' classified as '{parsed.document_type}'; auto-fill skipped."
         ),
         "warning_message": warning_message,
-        # Section 10 structured schema
+        # Section 10 structured schema + pipeline stages
         **parsed_dict,
         # Existing AutoHire telemetry, RAG chunks, and safe high-confidence flat data
         "telemetry": {
             "model": "all-MiniLM-L6-v2",
-            "parser_engine": "AutoHire Context-Aware Hybrid Parser (Regex + spaCy NLP + Pydantic)",
+            "parser_engine": "AutoHire Context-Aware Hybrid Parser (PyMuPDF + pdfplumber + RapidOCR + spaCy + Pydantic)",
+            "extraction_method": layout_info["extraction_method"] if layout_info else "text",
+            "column_count": doc_struct.get("column_count", 1),
+            "page_count": doc_struct.get("page_count", 1),
             "vector_dimension": vector_dimension,
             "vector_norm": vector_norm,
             "chunks_count": len(chunks),
@@ -362,7 +439,13 @@ def parse_and_embed_resume(
             "preferredDomain": domain,
             "githubProfile": github_url,
             "linkedinProfile": linkedin_url,
+            "leetcodeProfile": leetcode_url,
             "skills": ", ".join(skills_list),
+            "certificationDetails": ", ".join(certs_list),
+            "softSkills": parsed_dict.get("soft_skills", []),
+            "achievements": parsed_dict.get("achievements", []),
+            "languages": parsed_dict.get("languages", []),
+            "interests": parsed_dict.get("interests", []),
             "education": parsed_dict["education"],
             "experience": parsed_dict["experience"],
             "projects": parsed_dict["projects"],

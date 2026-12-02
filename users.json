@@ -3,8 +3,8 @@
     "id": "568dda5ce4a26bba63e4f08ff67ff015",
     "name": "Gowtham Kumar M",
     "email": "gowtham.test.profile@example.com",
-    "passwordSalt": "df764041e5f0fbe08cdfecef92865470",
-    "passwordHash": "3460914312a686f9d03b60200f15f685caa0f05e3f09f5b879d2ebfbcb66efa991940d2dd6d62ff18d37a44ac208281d3496fde6e0c98396731b7628250ad2be",
+    "passwordSalt": "74776a3e810b3de2da37b9f8795a79c6",
+    "passwordHash": "412c556cf49b3b93e4f34bc56927d7a60c2e0c4375ef18886557cef3e0acc894eb1de533a6f90b3186a67efbde8a2a96510bddd4aa5e13317a02e0529cdd012c",
     "password": "PermanentSecretPass123!",
     "picture": "",
     "githubProfile": "https://github.com/mgowthamkumar",
@@ -25,10 +25,18 @@
       "linkedinProfile": "https://linkedin.com/in/mgowthamkumar",
       "linkedinUsername": "mgowthamkumar",
       "picture": "",
-      "projects": []
+      "projects": [],
+      "location": "",
+      "skills": "",
+      "certificationDetails": "",
+      "leetcodeProfile": ""
     },
     "isVerified": true,
-    "emailVerified": true
+    "emailVerified": true,
+    "location": "",
+    "skills": "",
+    "certificationDetails": "",
+    "leetcodeProfile": ""
   },
   {
     "id": "92a31615-3ead-4f82-a31b-cec94b628ddd",

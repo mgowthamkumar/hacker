@@ -62,14 +62,21 @@ SKILL_TAXONOMY: Dict[str, Dict[str, str]] = {
     "spring": ("Spring Boot", "Backend Framework"),
     "spring boot": ("Spring Boot", "Backend Framework"),
     "graphql": ("GraphQL", "API Technology"),
-    "rest api": ("REST API", "API Technology"),
-    "restful apis": ("REST API", "API Technology"),
+    "rest api": ("REST APIs", "API Technology"),
+    "rest apis": ("REST APIs", "API Technology"),
+    "restful api": ("REST APIs", "API Technology"),
+    "restful apis": ("REST APIs", "API Technology"),
     "grpc": ("gRPC", "API Technology"),
     "websocket": ("WebSockets", "API Technology"),
+    "json": ("JSON", "Data Format"),
     # AI / ML / Data Science
     "machine learning": ("Machine Learning", "AI & ML"),
     "deep learning": ("Deep Learning", "AI & ML"),
     "artificial intelligence": ("Artificial Intelligence", "AI & ML"),
+    "large language models": ("Large Language Models", "AI & ML"),
+    "large language model": ("Large Language Models", "AI & ML"),
+    "llms": ("Large Language Models", "AI & ML"),
+    "llm": ("Large Language Models", "AI & ML"),
     "natural language processing": ("Natural Language Processing", "AI & ML"),
     "nlp": ("NLP", "AI & ML"),
     "computer vision": ("Computer Vision", "AI & ML"),
@@ -94,6 +101,7 @@ SKILL_TAXONOMY: Dict[str, Dict[str, str]] = {
     "faiss": ("FAISS", "Vector Database"),
     "pinecone": ("Pinecone", "Vector Database"),
     "chromadb": ("ChromaDB", "Vector Database"),
+    "chroma db": ("ChromaDB", "Vector Database"),
     "pandas": ("Pandas", "Data Engineering & Analytics"),
     "numpy": ("NumPy", "Data Engineering & Analytics"),
     "scipy": ("SciPy", "Data Engineering & Analytics"),
@@ -102,7 +110,16 @@ SKILL_TAXONOMY: Dict[str, Dict[str, str]] = {
     "plotly": ("Plotly", "Data Visualization"),
     "tableau": ("Tableau", "Data Visualization"),
     "power bi": ("Power BI", "Data Visualization"),
+    "microsoft excel": ("Microsoft Excel", "Data Analytics"),
+    "ms excel": ("Microsoft Excel", "Data Analytics"),
     "excel": ("Microsoft Excel", "Data Analytics"),
+    "google colab": ("Google Colab", "Developer Tools"),
+    "colab": ("Google Colab", "Developer Tools"),
+    "vs code": ("VS Code", "Developer Tools"),
+    "vscode": ("VS Code", "Developer Tools"),
+    "visual studio code": ("VS Code", "Developer Tools"),
+    "jupyter": ("Jupyter Notebook", "Developer Tools"),
+    "jupyter notebook": ("Jupyter Notebook", "Developer Tools"),
     "spss": ("SPSS", "Statistical Analysis"),
     "pyspark": ("PySpark", "Big Data"),
     "spark": ("Apache Spark", "Big Data"),
@@ -111,6 +128,10 @@ SKILL_TAXONOMY: Dict[str, Dict[str, str]] = {
     "kafka": ("Apache Kafka", "Data Streaming"),
     "airflow": ("Apache Airflow", "Data Orchestration"),
     # Databases
+    "database management": ("Database Management", "Database"),
+    "database management system": ("Database Management", "Database"),
+    "database management systems": ("Database Management", "Database"),
+    "dbms": ("Database Management", "Database"),
     "postgresql": ("PostgreSQL", "Database"),
     "postgres": ("PostgreSQL", "Database"),
     "mysql": ("MySQL", "Database"),
@@ -221,6 +242,11 @@ NON_CANDIDATE_EMAIL_PREFIXES: Set[str] = {
 RESERVED_GITHUB_PATHS: Set[str] = {
     "features", "topics", "explore", "about", "pricing", "login", "signup",
     "settings", "marketplace", "orgs", "sponsors", "trending", "collections",
+}
+
+RESERVED_LEETCODE_PATHS: Set[str] = {
+    "problemset", "problems", "explore", "contest", "discuss", "interview",
+    "store", "subscribe", "accounts", "studyplan", "company", "tag",
 }
 
 NON_NAME_TITLES: Set[str] = {
@@ -436,6 +462,28 @@ def validate_linkedin_candidate(raw: str) -> Optional[str]:
     return None
 
 
+def validate_leetcode_candidate(raw: str) -> Optional[str]:
+    """Normalize and validate a personal LeetCode profile URL or handle."""
+    if not raw:
+        return None
+    m = re.search(
+        r"(?:https?://)?(?:www\.)?leetcode\.com/(?:u/)?([a-zA-Z0-9_.\-]{2,40})",
+        raw,
+        re.IGNORECASE,
+    )
+    if m:
+        handle = m.group(1).strip().rstrip("/.")
+        if handle.lower() not in RESERVED_LEETCODE_PATHS:
+            return f"https://leetcode.com/u/{handle}"
+        return None
+    m2 = re.search(r"\bleetcode\b\s*[:\-]\s*(?:u/|@)?([a-zA-Z0-9_.\-]{2,40})", raw, re.IGNORECASE)
+    if m2:
+        handle = m2.group(1).strip()
+        if handle.lower() not in {"profile", "link", "url", "account", "none", "na", "n/a"} and handle.lower() not in RESERVED_LEETCODE_PATHS:
+            return f"https://leetcode.com/u/{handle}"
+    return None
+
+
 def clean_person_name_candidate(raw: str) -> str:
     """Normalize whitespace and capitalization while preserving single-letter initials."""
     cleaned = re.sub(r"[^A-Za-z\s.'\-]", " ", raw or "").strip()
@@ -477,6 +525,9 @@ def is_plausible_candidate_name(raw: str) -> Tuple[bool, str]:
 
     if any(w in {"in", "at", "for", "with", "and", "the", "of", "to", "on", "by", "is", "an", "a", "from", "dear", "mr", "ms", "mrs", "dr", "prof", "sir", "madam", "hiring", "manager", "recruiter", "interviewer", "seeking", "aspiring", "motivated", "passionate", "experienced"} for w in lower_words):
         return False, "Contains greeting, title, or prose stopword"
+
+    if any(w in {"github", "linkedin", "leetcode", "hackerrank", "codechef", "codeforces", "kaggle", "portfolio", "profile", "link", "url", "website", "resume", "cv", "contact", "email", "phone", "mobile", "address", "location", "skills", "projects", "education", "certifications", "achievements", "languages", "hobbies", "interests", "summary", "objective"} for w in lower_words):
+        return False, "Contains platform, contact label, or resume heading keyword"
 
     if any(w in SKILL_TAXONOMY for w in lower_words) and len(lower_words) <= 3:
         # e.g., "Machine Learning" or "Python Developer"
@@ -555,6 +606,9 @@ def verify_evidence_grounding(value: Any, evidence: Optional[str], normalized_te
         slug = val_str.rsplit("/", 1)[-1]
         return slug in norm_doc
     if val_str.startswith("https://www.linkedin.com/"):
+        slug = val_str.rsplit("/", 1)[-1]
+        return slug in norm_doc
+    if val_str.startswith("https://leetcode.com/"):
         slug = val_str.rsplit("/", 1)[-1]
         return slug in norm_doc
     digits = re.sub(r"\D", "", val_str)

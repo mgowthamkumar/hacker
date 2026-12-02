@@ -74,7 +74,8 @@
             { targetKey: "dob", src: cand.dob, label: "Date of Birth" },
             { targetKey: "location", src: cand.location, label: "Location" },
             { targetKey: "githubProfile", src: cand.github, label: "GitHub Profile" },
-            { targetKey: "linkedinProfile", src: cand.linkedin, label: "LinkedIn Profile" }
+            { targetKey: "linkedinProfile", src: cand.linkedin, label: "LinkedIn Profile" },
+            { targetKey: "leetcodeProfile", src: cand.leetcode, label: "LeetCode Profile (Optional)" }
         ];
 
         for (const item of fieldMap) {
@@ -150,6 +151,14 @@
         }
         if (Array.isArray(parsedResult.certifications) && parsedResult.certifications.length > 0) {
             result.applied.certifications = parsedResult.certifications;
+            const certNames = parsedResult.certifications.map(c => (typeof c === "string" ? c : (c && c.name) || "")).filter(Boolean);
+            if (typeof userSelections.certificationDetails === "string" && userSelections.certificationDetails.trim() !== "") {
+                result.applied.certificationDetails = userSelections.certificationDetails.trim();
+            } else if (certNames.length > 0 && !current.certificationDetails) {
+                result.applied.certificationDetails = certNames.join(", ");
+            }
+        } else if (typeof userSelections.certificationDetails === "string" && userSelections.certificationDetails.trim() !== "") {
+            result.applied.certificationDetails = userSelections.certificationDetails.trim();
         }
         if (Array.isArray(parsedResult.projects) && parsedResult.projects.length > 0) {
             result.applied.extractedProjects = parsedResult.projects;
@@ -571,22 +580,42 @@
                 { key: "dob", field: cand.dob, label: "Date of Birth", type: "text", autocomplete: "bday" },
                 { key: "location", field: cand.location, label: "Location", type: "text", autocomplete: "address-level2" },
                 { key: "linkedinProfile", field: cand.linkedin, label: "LinkedIn Profile", type: "url", autocomplete: "url" },
-                { key: "githubProfile", field: cand.github, label: "GitHub Profile", type: "url", autocomplete: "url" }
+                { key: "githubProfile", field: cand.github, label: "GitHub Profile", type: "url", autocomplete: "url" },
+                { key: "leetcodeProfile", field: cand.leetcode, label: "LeetCode Profile (Optional)", type: "url", autocomplete: "url" }
             ];
+
+            const classEvidenceList = Array.isArray(parsedResult.classification_evidence) ? parsedResult.classification_evidence : [];
+            const isUncertainDoc = allow && parsedResult.classification_status === "uncertain";
+            const autoStatusText = allow
+                ? (isUncertainDoc
+                    ? "Verification Warning: Potentially valid resume with partial structure — inspect fields carefully before saving."
+                    : "Eligible for extraction (Verified fields ready for confirmation).")
+                : "Disabled (Non-resume document).";
 
             let html = `<div class="ah-review-panel" id="ahReviewPanel">`;
             html += `
                 <div class="ah-review-header">
                     <div>
                         <div style="font-weight:800; font-size:1.05rem; color:#fff; margin-bottom:4px;">
-                            Context-Aware Document Intelligence Review
+                            DOCUMENT TYPE: ${escapeHtml(docType)}
                         </div>
-                        <div style="font-size:0.84rem; color:#94a3b8;">
+                        <div style="font-size:0.84rem; color:#94a3b8; margin-bottom:6px;">
+                            <strong>Auto-Fill Status:</strong> ${escapeHtml(autoStatusText)}
+                        </div>
+                        <div style="font-size:0.82rem; color:#cbd5e1;">
                             ${escapeHtml(parsedResult.document_type_evidence || "")}
                         </div>
+                        ${classEvidenceList.length > 0 ? `
+                            <div style="margin-top:8px; font-size:0.8rem; color:#94a3b8;">
+                                <strong style="color:#e2e8f0;">Classification evidence:</strong>
+                                <ul style="margin:4px 0 0 18px; padding:0;">
+                                    ${classEvidenceList.map(item => `<li>${escapeHtml(item)}</li>`).join("")}
+                                </ul>
+                            </div>
+                        ` : ""}
                     </div>
-                    <span class="ah-doc-type-pill ${allow ? "ah-doc-valid" : "ah-doc-blocked"}">
-                        ${allow ? "✅" : "⛔"} Document: ${escapeHtml(docType)}
+                    <span class="ah-doc-type-pill ${allow ? (isUncertainDoc ? "badge-uncertain" : "ah-doc-valid") : "ah-doc-blocked"}">
+                        ${allow ? (isUncertainDoc ? "⚠️" : "✅") : "⛔"} Document Type: ${escapeHtml(docType)}
                     </span>
                 </div>
             `;
@@ -598,12 +627,19 @@
                         ${escapeHtml(parsedResult.warning_message || "Uploaded file is not a valid resume or CV. Please upload a resume or enter your details manually below.")}
                     </div>
                     <div class="ah-actions-bar">
-                        <button type="button" class="ah-btn-secondary" id="ahBtnManualEntry">✏️ Enter Information Manually</button>
+                        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                            ${typeof config.onRetry === "function" ? `<button type="button" class="ah-btn-secondary" id="ahBtnRetryExtract">🔄 Retry Extraction</button>` : ""}
+                            <button type="button" class="ah-btn-secondary" id="ahBtnManualEntry">✏️ Enter Information Manually</button>
+                        </div>
                     </div>
                 `;
                 html += `</div>`;
                 container.innerHTML = html;
                 container.style.display = "block";
+                const retryBtn = document.getElementById("ahBtnRetryExtract");
+                if (retryBtn && typeof config.onRetry === "function") {
+                    retryBtn.addEventListener("click", () => config.onRetry());
+                }
                 const manualBtn = document.getElementById("ahBtnManualEntry");
                 if (manualBtn) {
                     manualBtn.addEventListener("click", () => {
@@ -614,6 +650,15 @@
                 }
                 announce(`Automatic profile filling disabled. Document identified as ${docType}.`);
                 return;
+            }
+
+            if (isUncertainDoc) {
+                html += `
+                    <div class="ah-alert-banner" style="background:rgba(234,179,8,0.12); border-color:rgba(234,179,8,0.45); color:#fde047;" role="status">
+                        <strong>⚠️ Verification Warning:</strong>
+                        ${escapeHtml(parsedResult.warning_message || "Resume classification had partial structural cues. Please inspect and confirm each field.")}
+                    </div>
+                `;
             }
 
             // Render field cards with evidence, confidence, ambiguity resolution, and inline correction
@@ -696,18 +741,23 @@
             });
             html += `</div>`;
 
-            // Structured sections: Skills, Education, Experience, Projects, Certifications
+            // Structured sections: Skills, Education, Experience, Projects, Certifications, Soft Skills, Achievements, Languages, Interests
             const skills = Array.isArray(parsedResult.skills) ? parsedResult.skills : [];
             const edu = Array.isArray(parsedResult.education) ? parsedResult.education : [];
             const exp = Array.isArray(parsedResult.experience) ? parsedResult.experience : [];
             const projs = Array.isArray(parsedResult.projects) ? parsedResult.projects : [];
+            const certs = Array.isArray(parsedResult.certifications) ? parsedResult.certifications : [];
+            const softSkills = Array.isArray(parsedResult.soft_skills) ? parsedResult.soft_skills : [];
+            const achievements = Array.isArray(parsedResult.achievements) ? parsedResult.achievements : [];
+            const languages = Array.isArray(parsedResult.languages) ? parsedResult.languages : [];
+            const interests = Array.isArray(parsedResult.interests) ? parsedResult.interests : [];
             const excluded = Array.isArray(parsedResult.excluded_entities) ? parsedResult.excluded_entities : [];
 
             html += `<div class="ah-section-grid">`;
             html += `
                 <div class="ah-subpanel">
                     <h4>💻 Verified Technical Skills (${skills.length})</h4>
-                    ${skills.length ? `<ul class="ah-item-list">${skills.slice(0, 12).map(s => `<li><strong>${escapeHtml(s.name)}</strong> (${escapeHtml(s.category)}) — <span style="color:#94a3b8;">${escapeHtml(s.source_section)}</span></li>`).join("")}</ul>` : `<p style="font-size:0.82rem; color:#94a3b8;">No technical skills detected.</p>`}
+                    ${skills.length ? `<ul class="ah-item-list">${skills.slice(0, 16).map(s => `<li><strong>${escapeHtml(s.name)}</strong> (${escapeHtml(s.category)}) — <span style="color:#94a3b8;">${escapeHtml(s.source_section)}</span></li>`).join("")}</ul>` : `<p style="font-size:0.82rem; color:#94a3b8;">No technical skills detected.</p>`}
                 </div>
                 <div class="ah-subpanel">
                     <h4>🎓 Education (${edu.length})</h4>
@@ -721,6 +771,20 @@
                     <h4>🚀 Projects (${projs.length})</h4>
                     ${projs.length ? `<ul class="ah-item-list">${projs.map(p => `<li><strong>${escapeHtml(p.title)}</strong>${p.tech_stack && p.tech_stack.length ? `<br><span style="color:#38bdf8;">Stack: ${escapeHtml(p.tech_stack.join(", "))}</span>` : ""}</li>`).join("")}</ul>` : `<p style="font-size:0.82rem; color:#94a3b8;">No projects detected.</p>`}
                 </div>
+                <div class="ah-subpanel">
+                    <h4>📜 Certifications (${certs.length})</h4>
+                    ${certs.length ? `<ul class="ah-item-list">${certs.map(c => `<li>${escapeHtml(typeof c === "string" ? c : c.name)}</li>`).join("")}</ul>` : `<p style="font-size:0.82rem; color:#94a3b8;">No certifications detected.</p>`}
+                </div>
+                ${(softSkills.length || achievements.length || languages.length || interests.length) ? `
+                <div class="ah-subpanel">
+                    <h4>🌟 Additional Profile Details</h4>
+                    <ul class="ah-item-list">
+                        ${softSkills.length ? `<li><strong>Soft Skills:</strong> ${escapeHtml(softSkills.join(", "))}</li>` : ""}
+                        ${achievements.length ? `<li><strong>Achievements:</strong> ${escapeHtml(achievements.join(" | "))}</li>` : ""}
+                        ${languages.length ? `<li><strong>Languages:</strong> ${escapeHtml(languages.join(", "))}</li>` : ""}
+                        ${interests.length ? `<li><strong>Interests:</strong> ${escapeHtml(interests.join(", "))}</li>` : ""}
+                    </ul>
+                </div>` : ""}
             `;
             html += `</div>`;
 

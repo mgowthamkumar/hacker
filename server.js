@@ -712,14 +712,86 @@ app.post(["/api/resume/parse-autofill", "/api/rag/resume-autofill"], memoryUploa
             }
         }
 
-        // 2. Context-aware Node fallback when Python backends are offline
+        // 2. Bridge directly to Python context_resume_parser CLI if FastAPI HTTP servers are offline
+        if (uploadedFile && uploadedFile.buffer) {
+            try {
+                const pyResult = await new Promise((resolve, reject) => {
+                    const pyCmd = resolvePythonCommand();
+                    const child = spawn(
+                        pyCmd,
+                        ["-m", "context_resume_parser.cli", "--filename", filename],
+                        { cwd: __dirname, windowsHide: true }
+                    );
+                    let stdout = "";
+                    let stderr = "";
+                    const timer = setTimeout(() => {
+                        try { child.kill(); } catch (_) {}
+                        reject(new Error("Python CLI parser timeout"));
+                    }, 15000);
+                    child.stdout.on("data", chunk => { stdout += chunk.toString("utf8"); });
+                    child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
+                    child.on("error", err => {
+                        clearTimeout(timer);
+                        reject(err);
+                    });
+                    child.on("close", code => {
+                        clearTimeout(timer);
+                        if (code === 0 && stdout.trim()) {
+                            try {
+                                resolve(JSON.parse(stdout));
+                                return;
+                            } catch (parseErr) {
+                                reject(parseErr);
+                                return;
+                            }
+                        }
+                        reject(new Error(stderr || `Python CLI exited with ${code}`));
+                    });
+                    child.stdin.write(uploadedFile.buffer);
+                    child.stdin.end();
+                });
+                if (pyResult && pyResult.success) {
+                    return res.json(pyResult);
+                }
+            } catch (cliErr) {
+                // Fall through to pure Node decompression fallback
+            }
+        }
+
+        // 3. Context-aware Node fallback (with FlateDecode PDF stream decompression instead of raw binary garbage)
         if (uploadedFile && uploadedFile.buffer && !resumeText) {
-            const bufStr = uploadedFile.buffer.toString("utf-8");
             if (filename.toLowerCase().endsWith(".pdf")) {
-                const asciiOnly = uploadedFile.buffer.toString("latin1").replace(/[^\x20-\x7E\r\n\t]/g, " ");
-                resumeText = asciiOnly.trim();
+                const zlib = require("zlib");
+                const latinStr = uploadedFile.buffer.toString("latin1");
+                const extractedParts = [];
+                const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
+                let match;
+                while ((match = streamRe.exec(latinStr)) !== null) {
+                    const streamBuf = Buffer.from(match[1], "latin1");
+                    let decoded = match[1];
+                    try {
+                        decoded = zlib.inflateSync(streamBuf).toString("latin1");
+                    } catch (_) {}
+                    const tjMatches = decoded.match(/\(([^()]*)\)\s*T[jJ]/g) || [];
+                    tjMatches.forEach(item => {
+                        const inner = item.replace(/^\(|\)\s*T[jJ]$/g, "").replace(/\\([()\\])/g, "$1");
+                        if (/[A-Za-z0-9]/.test(inner)) extractedParts.push(inner);
+                    });
+                    const tjArrMatches = decoded.match(/\[[^\]]*\]\s*TJ/g) || [];
+                    tjArrMatches.forEach(arrItem => {
+                        const parts = [];
+                        const strRe = /\(([^()]*)\)/g;
+                        let sm;
+                        while ((sm = strRe.exec(arrItem)) !== null) {
+                            parts.push(sm[1].replace(/\\([()\\])/g, "$1"));
+                        }
+                        const joinedArr = parts.join("").trim();
+                        if (/[A-Za-z0-9]/.test(joinedArr)) extractedParts.push(joinedArr);
+                    });
+                }
+                resumeText = extractedParts.join("\n").trim();
             } else {
-                resumeText = bufStr;
+                resumeText = uploadedFile.buffer.toString("utf-8");
             }
         }
 
@@ -1147,6 +1219,10 @@ app.post(["/submit-registration", "/api/profile/register"], memoryUpload.any(), 
         const fullName = String(body.fullName || body.name || "").trim();
         const emailAddress = String(body.emailAddress || body.email || "").trim().toLowerCase();
         const password = String(body.accountPassword || body.password || "AutoHire@2026");
+        const location = String(body.location || "").trim();
+        const skills = String(body.skills || body.technicalSkills || "").trim();
+        const certificationDetails = String(body.certificationDetails || "").trim();
+        const leetcodeProfile = String(body.leetcodeProfile || body.leetcode || "").trim();
         const githubProfile = String(body.githubProfile || body.github || "").trim();
         const githubUsername = String(body.githubUsername || "").trim();
         const linkedinProfile = String(body.linkedinProfile || body.linkedin || "").trim();
@@ -1180,7 +1256,29 @@ app.post(["/submit-registration", "/api/profile/register"], memoryUpload.any(), 
                 githubUsername,
                 linkedinProfile,
                 linkedinUsername,
+                leetcodeProfile,
+                location,
+                skills,
+                certificationDetails,
                 projects,
+                profile: {
+                    fullName,
+                    emailAddress,
+                    mobileNumber: String(body.mobileNumber || "").trim(),
+                    dob: String(body.dob || "").trim(),
+                    location,
+                    userType: String(body.userType || "").trim(),
+                    experienceLevel: String(body.experienceLevel || "").trim(),
+                    preferredDomain: String(body.preferredDomain || "").trim(),
+                    skills,
+                    certificationDetails,
+                    leetcodeProfile,
+                    githubProfile,
+                    githubUsername,
+                    linkedinProfile,
+                    linkedinUsername,
+                    projects
+                },
                 isVerified: true
             };
             users.push(user);
@@ -1191,11 +1289,16 @@ app.post(["/submit-registration", "/api/profile/register"], memoryUpload.any(), 
                 user.passwordSalt = passwordData.salt;
                 user.passwordHash = passwordData.hash;
             }
-            if (githubProfile) user.githubProfile = githubProfile;
-            if (githubUsername) user.githubUsername = githubUsername;
-            if (linkedinProfile) user.linkedinProfile = linkedinProfile;
-            if (linkedinUsername) user.linkedinUsername = linkedinUsername;
-            if (projects && projects.length > 0) user.projects = projects;
+            if (!user.profile) user.profile = {};
+            if (location) { user.location = location; user.profile.location = location; }
+            if (skills) { user.skills = skills; user.profile.skills = skills; }
+            if (certificationDetails) { user.certificationDetails = certificationDetails; user.profile.certificationDetails = certificationDetails; }
+            if (leetcodeProfile) { user.leetcodeProfile = leetcodeProfile; user.profile.leetcodeProfile = leetcodeProfile; }
+            if (githubProfile) { user.githubProfile = githubProfile; user.profile.githubProfile = githubProfile; }
+            if (githubUsername) { user.githubUsername = githubUsername; user.profile.githubUsername = githubUsername; }
+            if (linkedinProfile) { user.linkedinProfile = linkedinProfile; user.profile.linkedinProfile = linkedinProfile; }
+            if (linkedinUsername) { user.linkedinUsername = linkedinUsername; user.profile.linkedinUsername = linkedinUsername; }
+            if (projects && projects.length > 0) { user.projects = projects; user.profile.projects = projects; }
         }
 
         writeUsers(users);

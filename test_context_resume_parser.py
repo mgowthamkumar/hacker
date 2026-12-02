@@ -1,11 +1,15 @@
 """Comprehensive test suite for Context-Aware AI Resume Parser and FastAPI integrations."""
 
+import glob
 import io
 import json
+import os
 import unittest
 from unittest.mock import patch
 
 import docx
+import pymupdf
+from PIL import Image, ImageDraw, ImageFont
 from fastapi.testclient import TestClient
 
 from app1 import app as app1_fastapi
@@ -487,6 +491,251 @@ class ContextAwareResumeParserTests(unittest.TestCase):
             # Stage 4 grounding MUST reject any LLM value whose evidence is not in the document
             self.assertIsNone(parsed.candidate.full_name.value)
             self.assertFalse(parsed.candidate.full_name.auto_prefill)
+
+    def test_14_uploaded_workspace_pdfs_classified_as_resume(self):
+        pdfs = sorted(glob.glob(os.path.join("uploads", "*Gowtham_Kumar_Resume*.pdf")))
+        self.assertGreaterEqual(len(pdfs), 1)
+        for pdf_path in pdfs:
+            with open(pdf_path, "rb") as f:
+                pdf_bytes = f.read()
+            res = parse_and_embed_resume("", filename=os.path.basename(pdf_path), file_bytes=pdf_bytes)
+            self.assertEqual(res["document_type"], "resume")
+            self.assertTrue(res["allow_autofill"])
+            self.assertEqual(res["candidate"]["full_name"]["value"], "Gowtham Kumar")
+            self.assertGreater(len(res["projects"]), 0)
+            self.assertGreater(len(res["skills"]), 0)
+
+    def test_15_two_column_asymmetric_pdf_complete_extraction_and_hyperlinks(self):
+        # Construct an asymmetric (35%/65%) two-column PDF matching Section 1 & Section 8 layout
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+
+        # Top header banner
+        page.insert_text((36, 48), "GOWTHAM KUMAR M", fontsize=18)
+
+        # Left column sidebar (x=36..200)
+        left_lines = [
+            (92, "CONTACT", 11),
+            (112, "+91 9876543210", 9.5),
+            (128, "gowtham@gmail.com", 9.5),
+            (144, "Tiruppur, Tamil Nadu", 9.5),
+            (160, "GitHub Profile", 9.5),
+            (176, "LinkedIn Profile", 9.5),
+            (192, "LeetCode Profile", 9.5),
+            (230, "SOFT SKILLS", 11),
+            (248, "Problem Solving, Communication", 9.5),
+            (264, "Teamwork, Adaptability", 9.5),
+            (300, "LANGUAGES", 11),
+            (318, "English, Tamil", 9.5),
+            (354, "HOBBIES / INTERESTS", 11),
+            (372, "Open Source, Competitive Coding", 9.5),
+        ]
+        for y, txt, sz in left_lines:
+            page.insert_text((36, y), txt, fontsize=sz)
+
+        # Embed real clickable PDF URI hyperlinks behind label text
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(36, 150, 140, 164), "uri": "https://github.com/mgowthamkumar"})
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(36, 166, 140, 180), "uri": "https://www.linkedin.com/in/gowtham-kumar"})
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(36, 182, 140, 196), "uri": "https://leetcode.com/u/gowthamkumar"})
+
+        # Right main column (x=228..560) — notice several lines sit in 228..450 and would fail a naive 50% split
+        right_lines = [
+            (92, "PROFILE", 11),
+            (110, "Motivated AI and ML undergraduate engineering scalable RAG systems and APIs.", 9.5),
+            (142, "EDUCATION", 11),
+            (160, "Bachelor of Technology - Artificial Intelligence and Machine Learning", 10),
+            (176, "Sri Shakthi Institute of Engineering and Technology", 9.5),
+            (192, "2024 - 2028 | CGPA: 7.7", 9.5),
+            (226, "PROJECTS", 11),
+            (244, "Cognitive Adaptive Learning System", 10),
+            (260, "Built personalized learning engine using Python and Machine Learning.", 9.5),
+            (282, "AutoHire AI", 10),
+            (298, "Developed context-aware career platform using FastAPI, Node.js, ChromaDB, and Large Language Models.", 9.5),
+            (334, "TECHNICAL SKILLS", 11),
+            (352, "Python, HTML / CSS / JavaScript, FastAPI / Node.js / REST APIs", 9.5),
+            (368, "JSON / ChromaDB, Machine Learning, Large Language Models", 9.5),
+            (384, "VS Code / GitHub / Google Colab, Microsoft Excel, Database Management", 9.5),
+            (418, "CERTIFICATIONS", 11),
+            (436, "NPTEL Machine Learning Certification", 9.5),
+            (470, "ACHIEVEMENTS", 11),
+            (488, "Smart India Hackathon Finalist", 9.5),
+        ]
+        for y, txt, sz in right_lines:
+            page.insert_text((228, y), txt, fontsize=sz)
+
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        client = TestClient(backendreal_app)
+        resp = client.post(
+            "/api/resume/parse-autofill",
+            files={"resumeFile": ("Gowtham_Kumar_Resume_Updated.pdf", pdf_bytes, "application/pdf")},
+        )
+        self.assertEqual(resp.status_code, 200)
+        res = resp.json()
+
+        self.assertEqual(res["document_type"], "resume")
+        self.assertTrue(res["allow_autofill"])
+        self.assertEqual(res["document_structure"]["column_count"], 2)
+        self.assertGreaterEqual(len(res["classification_evidence"]), 4)
+        self.assertEqual(res["candidate"]["full_name"]["value"], "Gowtham Kumar M")
+        self.assertEqual(res["candidate"]["email"]["value"], "gowtham@gmail.com")
+        self.assertEqual(res["candidate"]["phone"]["value"], "+91 9876543210")
+        self.assertEqual(res["candidate"]["location"]["value"], "Tiruppur, Tamil Nadu")
+        self.assertEqual(res["candidate"]["github"]["value"], "https://github.com/mgowthamkumar")
+        self.assertEqual(res["candidate"]["linkedin"]["value"], "https://www.linkedin.com/in/gowtham-kumar")
+        self.assertEqual(res["candidate"]["leetcode"]["value"], "https://leetcode.com/u/gowthamkumar")
+
+        self.assertEqual(len(res["education"]), 1)
+        self.assertIn("Bachelor of Technology", res["education"][0]["degree"])
+        self.assertIn("Artificial Intelligence and Machine Learning", res["education"][0]["department"])
+        self.assertEqual(res["education"][0]["institution"], "Sri Shakthi Institute of Engineering and Technology")
+        self.assertEqual(res["education"][0]["cgpa"], "7.7")
+
+        proj_titles = [p["title"] for p in res["projects"]]
+        self.assertIn("Cognitive Adaptive Learning System", proj_titles)
+        self.assertIn("AutoHire AI", proj_titles)
+
+        skill_names = {s["name"] for s in res["skills"]}
+        for expected in (
+            "Python", "HTML", "CSS", "JavaScript", "FastAPI", "Node.js",
+            "REST APIs", "JSON", "ChromaDB", "Machine Learning", "Large Language Models",
+            "VS Code", "GitHub", "Google Colab", "Microsoft Excel", "Database Management",
+        ):
+            self.assertIn(expected, skill_names)
+
+        self.assertGreaterEqual(len(res["soft_skills"]), 2)
+        self.assertGreaterEqual(len(res["certifications"]), 1)
+        self.assertGreaterEqual(len(res["achievements"]), 1)
+        self.assertIn("English", res["languages"])
+        self.assertGreaterEqual(len(res["interests"]), 1)
+
+        # Verify app1.py /analyzer classifies this exact two-column PDF cleanly without false rejection
+        app1_client = TestClient(app1_fastapi)
+        ana = app1_client.post(
+            "/analyzer",
+            files={"file": ("Gowtham_Kumar_Resume_Updated.pdf", pdf_bytes, "application/pdf")},
+        )
+        self.assertEqual(ana.status_code, 200)
+        ana_json = ana.json()
+        self.assertTrue(ana_json["is_valid_resume"])
+        self.assertEqual(ana_json["document_type"], "resume")
+        self.assertTrue(ana_json["allow_autofill"])
+
+    def test_16_resume_variants_no_experience_no_summary_heading_variants_and_multipage(self):
+        # A. Student resume without experience and without profile summary + alternate heading variations
+        variant_txt = """
+        DIVYA BHARATHI
+
+        PERSONAL DETAILS
+        divya.b@gmail.com | +91 9840011223
+        Coimbatore, Tamil Nadu
+
+        ACADEMIC QUALIFICATIONS
+        B.Tech in Artificial Intelligence, PSG College of Technology, 2026
+
+        TECH SKILLS
+        Python, FastAPI, Scikit-learn, SQL
+
+        PERSONAL PROJECTS
+        - CropYield Predictor: Built ML prediction pipeline using Python and Scikit-learn.
+        """
+        r_var = parse_and_embed_resume(variant_txt, "student_variant.txt")
+        self.assertEqual(r_var["document_type"], "resume")
+        self.assertTrue(r_var["allow_autofill"])
+        self.assertEqual(r_var["candidate"]["full_name"]["value"], "Divya Bharathi")
+        self.assertEqual(r_var["candidate"]["location"]["value"], "Coimbatore, Tamil Nadu")
+        self.assertEqual(len(r_var["experience"]), 0)
+
+        # Ensure app1.py /analyzer accepts student resume omitting Summary & Experience
+        app1_client = TestClient(app1_fastapi)
+        a_resp = app1_client.post("/analyzer", data={"resume_text": variant_txt})
+        self.assertEqual(a_resp.status_code, 200)
+        self.assertTrue(a_resp.json()["is_valid_resume"])
+
+        # B. Spaced uppercase headings ("E D U C A T I O N") & Multi-page PDF
+        mp_doc = pymupdf.open()
+        p1 = mp_doc.new_page(width=595, height=842)
+        p1.insert_text((50, 60), "RAHUL MENON", fontsize=16)
+        p1.insert_text((50, 90), "rahul.menon@gmail.com | +91 9811122233", fontsize=10)
+        p1.insert_text((50, 130), "A B O U T   M E", fontsize=11)
+        p1.insert_text((50, 150), "Full-stack engineer focused on Python and distributed APIs.", fontsize=10)
+        p1.insert_text((50, 190), "E D U C A T I O N", fontsize=11)
+        p1.insert_text((50, 210), "B.E Computer Science, Anna University, 2024", fontsize=10)
+
+        p2 = mp_doc.new_page(width=595, height=842)
+        p2.insert_text((50, 60), "T E C H N I C A L   S K I L L S", fontsize=11)
+        p2.insert_text((50, 80), "Python, FastAPI, React, Docker, PostgreSQL", fontsize=10)
+        p2.insert_text((50, 120), "P R O J E C T S", fontsize=11)
+        p2.insert_text((50, 140), "- TelemetryHub: High-throughput observability collector in Python and Docker", fontsize=10)
+        mp_bytes = mp_doc.tobytes()
+        mp_doc.close()
+
+        r_mp = parse_and_embed_resume("", filename="multipage_spaced.pdf", file_bytes=mp_bytes)
+        self.assertEqual(r_mp["document_type"], "resume")
+        self.assertTrue(r_mp["allow_autofill"])
+        self.assertEqual(r_mp["document_structure"]["page_count"], 2)
+        self.assertEqual(r_mp["candidate"]["full_name"]["value"], "Rahul Menon")
+        self.assertGreaterEqual(len(r_mp["projects"]), 1)
+
+    def test_17_scanned_image_only_pdf_uses_ocr_fallback(self):
+        # Create an image-only resume PDF with zero embedded text layer
+        img = Image.new("RGB", (1200, 1500), "white")
+        draw = ImageDraw.Draw(img)
+        try:
+            font_lg = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 38)
+            font_md = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 28)
+        except Exception:
+            font_lg = ImageFont.load_default(size=36)
+            font_md = ImageFont.load_default(size=26)
+
+        lines_to_draw = [
+            (80, 70, "PRIYA SHARMA", font_lg),
+            (80, 140, "CONTACT", font_md),
+            (80, 185, "priya.sharma@gmail.com | +91 9876501234", font_md),
+            (80, 260, "EDUCATION", font_md),
+            (80, 305, "B.Tech Computer Science, NIT Trichy, 2025", font_md),
+            (80, 380, "TECHNICAL SKILLS", font_md),
+            (80, 425, "Python, FastAPI, Docker, SQL", font_md),
+            (80, 500, "PROJECTS", font_md),
+            (80, 545, "AutoML Studio: Automated model training pipeline", font_md),
+        ]
+        for x, y, text, fnt in lines_to_draw:
+            draw.text((x, y), text, fill="black", font=fnt)
+
+        img_buf = io.BytesIO()
+        img.save(img_buf, format="PNG")
+
+        scan_doc = pymupdf.open()
+        scan_page = scan_doc.new_page(width=595, height=842)
+        scan_page.insert_image(pymupdf.Rect(20, 20, 575, 760), stream=img_buf.getvalue())
+        scan_bytes = scan_doc.tobytes()
+        scan_doc.close()
+
+        res = parse_and_embed_resume("", filename="scanned_resume.pdf", file_bytes=scan_bytes)
+        self.assertEqual(res["document_type"], "resume")
+        self.assertTrue(res["allow_autofill"])
+        self.assertEqual(res["telemetry"]["extraction_method"], "ocr_rapidocr")
+        self.assertEqual(res["pipeline_stages"]["extraction"]["method"], "ocr_rapidocr")
+        self.assertIsNotNone(res["candidate"]["full_name"]["value"])
+        self.assertIn("Priya", res["candidate"]["full_name"]["value"])
+
+    def test_18_rag_separation_never_hides_non_resume_classification(self):
+        random_doc = "Dear Hiring Manager,\n\nI am Arjun Iyer. Please find attached my resume for the position.\n\nSincerely,\nArjun Iyer"
+        res = parse_and_embed_resume(random_doc, "letter.txt")
+        self.assertEqual(res["document_type"], "cover_letter")
+        self.assertFalse(res["allow_autofill"])
+        # Even though chunks/embedding telemetry were generated cleanly, classification and autofill remain strictly separate
+        self.assertGreater(res["pipeline_stages"]["chunking"]["chunks_count"], 0)
+        self.assertFalse(res["pipeline_stages"]["classification"]["allow_autofill"])
+        self.assertFalse(res["pipeline_stages"]["autofill"]["enabled"])
+        self.assertEqual(res["data"]["fullName"], "")
+
+        # Verify invalid short/non-resume document -> OTHER
+        inv_res = parse_and_embed_resume("Grocery list: Milk, Bread, Eggs", "notes.txt")
+        self.assertEqual(inv_res["document_type"], "other")
+        self.assertFalse(inv_res["allow_autofill"])
+        self.assertEqual(inv_res["data"]["fullName"], "")
 
 
 if __name__ == "__main__":

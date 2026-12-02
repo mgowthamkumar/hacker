@@ -669,10 +669,14 @@ async def register_candidate_profile(request: Request):
     email = (data.get("emailAddress") or data.get("email") or "").strip().lower()
     mobile = data.get("mobileNumber") or data.get("mobile") or ""
     dob = data.get("dob") or ""
+    location = data.get("location") or ""
     password = data.get("password") or ""
     user_type = data.get("userType") or "student"
     experience_level = data.get("experienceLevel") or "fresher"
     preferred_domain = data.get("preferredDomain") or "ai"
+    skills = data.get("skills") or data.get("technicalSkills") or ""
+    certification_details = data.get("certificationDetails") or ""
+    leetcode_profile = data.get("leetcodeProfile") or data.get("leetcode") or ""
     github_profile = data.get("githubProfile") or ""
     linkedin_profile = data.get("linkedinProfile") or ""
     github_username = data.get("githubUsername") or ""
@@ -714,9 +718,13 @@ async def register_candidate_profile(request: Request):
         "emailAddress": email,
         "mobileNumber": _pick(mobile, existing_profile.get("mobileNumber"), ""),
         "dob": _pick(dob, existing_profile.get("dob"), ""),
+        "location": _pick(location, existing_profile.get("location"), ""),
         "userType": _pick(data.get("userType"), existing_profile.get("userType"), "student"),
         "experienceLevel": _pick(data.get("experienceLevel"), existing_profile.get("experienceLevel"), "fresher"),
         "preferredDomain": _pick(data.get("preferredDomain"), existing_profile.get("preferredDomain"), "ai"),
+        "skills": _pick(skills, existing_profile.get("skills"), ""),
+        "certificationDetails": _pick(certification_details, existing_profile.get("certificationDetails"), ""),
+        "leetcodeProfile": _pick(leetcode_profile, existing_profile.get("leetcodeProfile"), ""),
         "githubProfile": _pick(github_profile, existing_profile.get("githubProfile"), ""),
         "githubUsername": _pick(github_username, existing_profile.get("githubUsername"), ""),
         "linkedinProfile": _pick(linkedin_profile, existing_profile.get("linkedinProfile"), ""),
@@ -733,6 +741,10 @@ async def register_candidate_profile(request: Request):
         "passwordHash": p_hash or existing_user.get("passwordHash", ""),
         "password": password or existing_user.get("password", ""),
         "picture": profile_obj["picture"],
+        "location": profile_obj["location"],
+        "skills": profile_obj["skills"],
+        "certificationDetails": profile_obj["certificationDetails"],
+        "leetcodeProfile": profile_obj["leetcodeProfile"],
         "githubProfile": profile_obj["githubProfile"],
         "githubUsername": profile_obj["githubUsername"],
         "linkedinProfile": profile_obj["linkedinProfile"],
@@ -833,25 +845,16 @@ async def backendreal_analyze_resume(
     target_skills: Optional[str] = Form("")
 ):
     import re
+    from context_resume_parser.document_extractor import extract_document_with_layout, analyze_document_structure
+
     text = (resume_text or "").strip()
+    layout_info = None
     if file:
         try:
             content_bytes = await file.read()
-            ext = (file.filename.split(".")[-1] or "").lower()
-            if ext == "txt":
-                text = (content_bytes.decode("utf-8", errors="ignore") + "\n" + text).strip()
-            elif ext == "pdf":
-                try:
-                    from pypdf import PdfReader
-                    import io
-                    reader = PdfReader(io.BytesIO(content_bytes))
-                    extracted = "\n".join([page.extract_text() or "" for page in reader.pages])
-                    if extracted.strip():
-                        text = (extracted + "\n" + text).strip()
-                except Exception:
-                    clean = re.sub(r"[^\x20-\x7E\n\r\t]", " ", content_bytes.decode("latin1", errors="ignore"))
-                    if len(clean) > 30:
-                        text = (clean + "\n" + text).strip()
+            layout_info = extract_document_with_layout(content_bytes, filename=file.filename or "resume.pdf")
+            if layout_info and layout_info.get("text"):
+                text = (layout_info["text"] + "\n" + text).strip()
         except Exception as e:
             print("File extraction error:", e)
 
@@ -862,19 +865,21 @@ async def backendreal_analyze_resume(
     words = re.findall(r"\b\w+\b", text)
     word_count = len(words)
 
-    # 1. Personal Details & Resume Validity Check
-    has_email = bool(re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", text)) or any(k in text_lower for k in ["email:", "e-mail:", "mail id:"])
-    digits = len(re.findall(r"\d", text))
-    has_phone = bool(re.search(r"\b(?:\+?\d{1,3}[-\s]?)?\(?\d{3,5}\)?[-\s]?\d{3,5}[-\s]?\d{3,5}\b", text)) and digits >= 8
-    has_header = any(h in text_lower for h in ["personal details", "contact details", "candidate profile", "personal information"])
-    has_links = any(k in text_lower for k in ["linkedin.com", "github.com", "portfolio", "location:"])
-    
-    is_valid_resume = has_email or has_phone or has_header or has_links
+    # 1. Context-Aware Multi-Signal Document Classification
+    doc_struct = analyze_document_structure(
+        text,
+        filename=file.filename if file and file.filename else "resume.txt",
+        line_meta=layout_info["line_meta"] if layout_info and not (resume_text or "").strip() else None,
+        column_count=layout_info["column_count"] if layout_info else 1,
+        page_count=layout_info["page_count"] if layout_info else 1,
+        extraction_method=layout_info["extraction_method"] if layout_info else "text",
+    )
+    is_valid_resume = bool(doc_struct.allow_autofill)
     missing_sections = []
     if not is_valid_resume:
-        missing_sections.append("Personal Details (Name, Phone, Email, Location, LinkedIn/GitHub)")
+        missing_sections.append(doc_struct.document_type_evidence)
 
-    warning_msg = None if is_valid_resume else "⚠️ Invalid Resume Alert: Document does not contain a Personal Details section. Please upload a valid resume!"
+    warning_msg = None if is_valid_resume else f"⚠️ {doc_struct.document_type.replace('_', ' ').title()} Detected: {doc_struct.document_type_evidence}"
 
     # 2. Accurate Course & Domain Detection
     domain_name = "Engineering & Technology Candidate"

@@ -568,7 +568,12 @@
                 </div>
 
                 <div class="info-card">
-                    <label>Target Domain / Field</label>
+                    <label for="input-location">Location</label>
+                    <input type="text" id="input-location" autocomplete="address-level2" placeholder="City, State / Country">
+                </div>
+
+                <div class="info-card">
+                    <label for="input-domain">Target Domain / Field</label>
                     <select id="input-domain">
                         <option value="Engineering & Computer Science">💻 Engineering & Computer Science</option>
                         <option value="Arts, Design & Humanities">🎨 Arts, Design & Humanities</option>
@@ -579,8 +584,18 @@
                 </div>
 
                 <div class="info-card">
-                    <label>Technical Skills</label>
+                    <label for="input-skills">Technical Skills</label>
                     <input type="text" id="input-skills" placeholder="e.g. Python, React, SQL, Git">
+                </div>
+
+                <div class="info-card">
+                    <label for="input-certifications">Certification Details (Optional)</label>
+                    <input type="text" id="input-certifications" placeholder="e.g. AWS Cloud Practitioner, NPTEL ML">
+                </div>
+
+                <div class="info-card">
+                    <label for="input-leetcode">LeetCode Profile (Optional)</label>
+                    <input type="url" id="input-leetcode" placeholder="https://leetcode.com/u/username (optional)">
                 </div>
 
                 <!-- GitHub Profile Verification Input -->
@@ -753,9 +768,18 @@
             fieldInputs: {
                 fullName: "input-name",
                 emailAddress: "input-email",
+                location: "input-location",
                 skills: "input-skills",
+                certificationDetails: "input-certifications",
                 githubProfile: "input-github",
-                linkedinProfile: "input-linkedin"
+                linkedinProfile: "input-linkedin",
+                leetcodeProfile: "input-leetcode"
+            },
+            onRetry: () => {
+                const fileEl = document.getElementById("profileResumeFile");
+                if (fileEl && fileEl.files && fileEl.files[0]) {
+                    handleProfileResumeUpload(fileEl.files[0]);
+                }
             },
             onApplied: (mergeSummary, fullParsed) => {
                 latestProfileResumeMeta = fullParsed;
@@ -820,9 +844,23 @@
                 } catch (_) {}
             }
 
-            if (!parsedResult && window.AutoHireContextParserFallback) {
-                const text = await file.text().catch(() => "");
-                parsedResult = window.AutoHireContextParserFallback.parseResumeContextAwareFallback(text, file.name);
+            if (!parsedResult) {
+                const ext = (file.name || "").split(".").pop().toLowerCase();
+                if (ext === "pdf" || ext === "docx" || ext === "doc") {
+                    parsedResult = {
+                        success: false,
+                        allow_autofill: false,
+                        document_type: "other",
+                        classification_evidence: ["Backend PDF/DOCX extractor is currently unreachable."],
+                        document_type_evidence: "Could not reach backend server to extract binary PDF/DOCX layout.",
+                        warning_message: "Start the AutoHire backend server and click Retry Extraction, or enter fields manually below.",
+                        candidate: {},
+                        data: {}
+                    };
+                } else if (window.AutoHireContextParserFallback) {
+                    const text = await file.text().catch(() => "");
+                    parsedResult = window.AutoHireContextParserFallback.parseResumeContextAwareFallback(text, file.name);
+                }
             }
 
             if (parsedResult) {
@@ -845,8 +883,14 @@
 
             document.getElementById("input-name").value = profile.fullName || profile.name || "";
             document.getElementById("input-email").value = profile.emailAddress || profile.email || "";
+            if (document.getElementById("input-location")) document.getElementById("input-location").value = profile.location || "";
             document.getElementById("input-domain").value = profile.domain || profile.preferredDomain || "Engineering & Computer Science";
             document.getElementById("input-skills").value = profile.skills || "";
+            if (document.getElementById("input-certifications")) {
+                const certText = profile.certificationDetails || (Array.isArray(profile.certifications) ? profile.certifications.map(c => (typeof c === "string" ? c : (c && c.name) || "")).filter(Boolean).join(", ") : "");
+                document.getElementById("input-certifications").value = certText;
+            }
+            if (document.getElementById("input-leetcode")) document.getElementById("input-leetcode").value = profile.leetcodeProfile || "";
 
             if (profile.githubProfile) {
                 document.getElementById("input-github").value = profile.githubProfile;
@@ -1214,8 +1258,11 @@
 
             const nameVal = document.getElementById("input-name").value.trim();
             const emailVal = document.getElementById("input-email").value.trim().toLowerCase();
+            const locVal = (document.getElementById("input-location") && document.getElementById("input-location").value.trim()) || "";
             const domainVal = document.getElementById("input-domain").value;
             const skillsVal = document.getElementById("input-skills").value.trim();
+            const certDetailsVal = (document.getElementById("input-certifications") && document.getElementById("input-certifications").value.trim()) || "";
+            const leetcodeVal = (document.getElementById("input-leetcode") && document.getElementById("input-leetcode").value.trim()) || "";
 
             const profileData = {
                 ...currentStoredProfile,
@@ -1223,9 +1270,12 @@
                 name: nameVal || currentStoredProfile.name || "",
                 emailAddress: emailVal || currentStoredProfile.emailAddress || "",
                 email: emailVal || currentStoredProfile.email || "",
+                location: locVal || currentStoredProfile.location || "",
                 domain: domainVal || currentStoredProfile.domain || "",
                 preferredDomain: domainVal || currentStoredProfile.preferredDomain || "",
                 skills: skillsVal || currentStoredProfile.skills || "",
+                certificationDetails: certDetailsVal || currentStoredProfile.certificationDetails || "",
+                leetcodeProfile: leetcodeVal || currentStoredProfile.leetcodeProfile || "",
                 githubProfile: canonicalGh || currentStoredProfile.githubProfile || "",
                 githubUsername: ghUsername || currentStoredProfile.githubUsername || "",
                 linkedinProfile: canonicalLi || currentStoredProfile.linkedinProfile || "",

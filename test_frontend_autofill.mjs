@@ -148,16 +148,26 @@ test("Frontend HTML files properly wire review scripts, autocomplete, and native
     assert.match(regHtml, /ensureConfirmedBeforeSave/);
     assert.match(regHtml, /autocomplete="name"/);
     assert.match(regHtml, /autocomplete="new-password"/);
+    assert.match(regHtml, /id="location"/);
+    assert.match(regHtml, /id="technicalSkills"/);
+    assert.match(regHtml, /id="certificationDetails"/);
+    assert.match(regHtml, /id="leetcodeProfile"/);
 
     assert.match(profHtml, /resume-autofill-review\.js/);
     assert.match(profHtml, /context-resume-fallback\.js/);
     assert.match(profHtml, /id="profileResumeReviewContainer"/);
+    assert.match(profHtml, /id="input-location"/);
+    assert.match(profHtml, /id="input-certifications"/);
+    assert.match(profHtml, /id="input-leetcode"/);
     assert.match(profHtml, /ensureConfirmedBeforeSave/);
 
     assert.match(analyzerHtml, /context-resume-fallback\.js/);
     assert.match(analyzerHtml, /Context-Aware Ownership Verification/);
 
-    // Modern Web Guidance native <dialog> verification
+    // Modern Web Guidance native <dialog> verification & classification display
+    assert.match(reviewJs, /DOCUMENT TYPE:/);
+    assert.match(reviewJs, /Classification evidence:/);
+    assert.match(reviewJs, /ahBtnRetryExtract/);
     assert.match(reviewJs, /<dialog/);
     assert.match(reviewJs, /showModal\(\)/);
     assert.match(reviewJs, /overscroll-behavior:\s*contain/);
@@ -198,6 +208,23 @@ test("Express integration: /api/resume/parse-autofill and non-destructive /api/p
         assert.equal(parsed.allow_autofill, true);
         assert.equal(parsed.candidate.full_name.value, "Meera Krishnan");
         assert.equal(parsed.candidate.email.value, "meera.krishnan@gmail.com");
+
+        // 1b. Binary real workspace PDF upload via Express CLI bridge (/api/resume/parse-autofill)
+        const existingPdfPath = path.join(process.cwd(), "uploads", "1786127295526-Gowtham_Kumar_Resume.pdf");
+        if (fs.existsSync(existingPdfPath)) {
+            const pdfBuf = fs.readFileSync(existingPdfPath);
+            const pdfFd = new FormData();
+            pdfFd.append("resumeFile", new Blob([pdfBuf], { type: "application/pdf" }), "Gowtham_Kumar_Resume_Updated.pdf");
+            const pdfParseRes = await fetch(`${baseUrl}/api/resume/parse-autofill`, {
+                method: "POST",
+                body: pdfFd
+            });
+            assert.equal(pdfParseRes.status, 200);
+            const pdfParsed = await pdfParseRes.json();
+            assert.equal(pdfParsed.document_type, "resume");
+            assert.equal(pdfParsed.allow_autofill, true);
+            assert.equal(pdfParsed.candidate.full_name.value, "Gowtham Kumar");
+        }
 
         // 2. Cover letter upload -> blocked autofill
         const coverFd = new FormData();

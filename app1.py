@@ -185,104 +185,30 @@ def check_personal_details_section(raw_text: str) -> bool:
 
 def validate_resume_document(raw_text: str) -> tuple[bool, bool, str, list[str]]:
     """
-    Detect if the uploaded text is a genuine complete resume or a non-resume document (like a Marksheet/Transcript/Timetable).
-    Required Resume Categories:
-    1. Personal Details (Name, Phone, Email, Location, LinkedIn, GitHub, Portfolio)
-    2. Career Objective / Profile Summary / Target Role
-    3. Education (Degree/Course, College, University, Year, CGPA/GPA)
-    4. Technical / Core Skills (Programming, Web, Database, Tools, Technologies)
-    5. Work / Project Experience (Projects, Internships, Employment, Work History)
+    Validate document using multi-signal context-aware classification.
+    Supports two-column resumes, student/fresher resumes without work experience,
+    resumes omitting a summary section, and heading formatting variations,
+    while rejecting marksheets, cover letters, job postings, and empty/invalid files.
     """
-    lower_text = raw_text.lower()
-    words = re.findall(r"\b\w+\b", raw_text)
-    word_count = len(words)
+    if not raw_text or len(re.findall(r"\b\w+\b", raw_text)) < 6:
+        msg = "Document text is too short or unreadable to represent a valid resume or CV."
+        return False, False, msg, ["Insufficient readable document text"]
 
-    # 0. Context-Aware Document Type Check (reject cover letters & job postings)
     doc_struct = analyze_document_structure(raw_text)
-    if doc_struct.document_type in ("cover_letter", "job_application"):
-        msg = (
-            f"⚠️ {doc_struct.document_type.replace('_', ' ').title()} Detected: "
-            f"{doc_struct.document_type_evidence} Please upload a complete resume or CV."
-        )
-        return False, False, msg, [f"Document classified as {doc_struct.document_type}, not a Resume/CV"]
+    if doc_struct.document_type in ("cover_letter", "job_application", "other") or not doc_struct.allow_autofill:
+        msg = f"⚠️ {doc_struct.document_type.replace('_', ' ').title()} Detected: {doc_struct.document_type_evidence}"
+        return False, False, msg, [doc_struct.document_type_evidence]
 
-    # 1. Marksheet / Academic Transcript / Non-resume Document Detection
-    marksheet_keywords = [
-        "marksheet", "mark sheet", "grade sheet", "grade card", "statement of marks", "academic transcript",
-        "grade transcript", "semester mark", "sem 1", "sem 2", "sem 3", "sem 4", "sem 5", "sem 6", "sem 7", "sem 8",
-        "sem-1", "sem-2", "sem-3", "sem-4", "sem-5", "sem-6", "sem-7", "sem-8",
-        "semester 1", "semester 2", "semester 3", "semester 4", "semester 5", "semester 6", "semester 7", "semester 8",
-        "sgpa", "cgpa", "internal marks", "external marks", "subject code", "course code", "total marks",
-        "credits earned", "grade point", "controller of examinations", "provisional certificate",
-        "consolidated mark sheet", "examination report", "report card", "tabular mark list",
-        "result: pass", "result: fail", "end semester examination"
-    ]
-    
-    non_resume_keywords = [
-        "timetable", "time table", "class schedule", "lecture schedule", "period 1", "period 2", "period 3",
-        "hall ticket", "admit card", "fee receipt", "tax invoice", "bill of supply", "syllabus copy",
-        "experiment no", "lab manual", "aim of the experiment"
-    ]
+    missing_sections: list[str] = []
+    present = {s.section_type for s in doc_struct.sections if s.lines}
+    if "education" not in present and not doc_struct.classification_signals.get("has_degree"):
+        missing_sections.append("Education")
+    if "skills" not in present and not doc_struct.classification_signals.get("has_tech_signal"):
+        missing_sections.append("Technical Skills")
 
-    marksheet_hits = [kw for kw in marksheet_keywords if kw in lower_text]
-    non_resume_hits = [kw for kw in non_resume_keywords if kw in lower_text]
-
-    # Check for Work/Project Experience anchors
-    experience_anchors = [
-        "projects", "project", "experience", "work experience", "internship", "internships",
-        "work history", "employment", "key projects", "academic project", "mini project",
-        "major project", "responsibilities", "practical experience"
-    ]
-    has_experience = any(exp in lower_text for exp in experience_anchors)
-
-    # If it has 2+ marksheet keywords, or 1 marksheet/non-resume keyword without Work/Project Experience:
-    if len(marksheet_hits) >= 2 or (len(marksheet_hits) >= 1 and not has_experience) or len(non_resume_hits) >= 2:
-        msg = "⚠️ Marksheet / Non-Resume Document Detected: The uploaded document appears to be an Academic Marksheet or Grade Sheet, not a complete Resume. Please upload a complete resume containing Work/Project Experience, Technical Skills, and Profile Summary."
-        return False, False, msg, ["Document is an Academic Marksheet / Grade Sheet, not a Resume"]
-
-    missing_sections = []
-
-    # Category 1: PERSONAL DETAILS
-    if not check_personal_details_section(raw_text):
-        missing_sections.append("Personal Details & Contact Info (Name, Phone, Email, Location, LinkedIn/GitHub)")
-
-    # Category 2: CAREER OBJECTIVE / PROFILE SUMMARY
-    objective_anchors = [
-        "objective", "target role", "target job role", "career objective", "profile summary",
-        "professional summary", "summary", "career goal", "about me", "seeking role", "seeking a role", "aspiring"
-    ]
-    if not any(anchor in lower_text for anchor in objective_anchors):
-        missing_sections.append("Career Objective / Profile Summary")
-
-    # Category 3: EDUCATION
-    education_anchors = [
-        "education", "degree", "course", "specialization", "college", "university", "school", "academic",
-        "b.tech", "btech", "m.tech", "mtech", "b.e", "be", "b.sc", "bsc", "m.sc", "msc",
-        "bba", "mba", "b.com", "bcom", "bca", "mca", "diploma", "10th", "12th",
-        "cgpa", "gpa", "percentage", "year", "qualification"
-    ]
-    if not any(anchor in lower_text for anchor in education_anchors):
-        missing_sections.append("Education (Degree, Course, Specialization, College, University)")
-
-    # Category 4: TECHNICAL SKILLS
-    skills_anchors = [
-        "skills", "technical skills", "programming", "web technologies", "database",
-        "tools", "software", "technologies", "tech stack", "python", "javascript",
-        "java", "c++", "c#", "html", "css", "sql", "react", "nodejs", "git", "aws", "excel", "power bi",
-        "operating system", "operating systems", "os", "linux", "c", "data structures"
-    ]
-    if not any(anchor in lower_text for anchor in skills_anchors):
-        missing_sections.append("Technical / Core Skills")
-
-    # Category 5: WORK / PROJECT EXPERIENCE
-    if not has_experience:
-        missing_sections.append("Work / Project Experience (Key Projects, Internships, Employment)")
-
-    if missing_sections:
-        warning_msg = f"⚠️ Incomplete Resume Alert: Document is missing required section(s): {', '.join(missing_sections)}. Please upload a complete resume!"
-        return False, False, warning_msg, missing_sections
-
-    return True, True, "", []
+    is_complete = doc_struct.classification_status != "uncertain"
+    warning_msg = "" if is_complete else doc_struct.document_type_evidence
+    return True, True, warning_msg, missing_sections
 
 
 def clean_resume_text(raw_text: str) -> str:
@@ -1521,10 +1447,11 @@ async def analyze_resume(
     company_skills: str = Form("")
 ):
     raw_text = ""
+    file_contents: Optional[bytes] = None
     if file:
         try:
-            contents = await file.read()
-            raw_text = extract_text_from_file(contents, file.filename)
+            file_contents = await file.read()
+            raw_text = extract_text_from_file(file_contents, file.filename)
         except Exception:
             raw_text = ""
 
@@ -1534,10 +1461,26 @@ async def analyze_resume(
     if not raw_text.strip():
         raw_text = "Missing document text"
 
-    # 1. Document Resume Validation (Check required resume sections: Personal Details, Career Objective, Education, Technical Skills, Languages)
-    is_valid_resume, is_complete_resume, warning_msg, missing_sections = validate_resume_document(raw_text)
+    # 1. Separate Context-Aware Parsing (Preserving PyMuPDF/pdfplumber columns, links, tables & OCR)
+    context_parsed_payload = parse_and_embed_resume(
+        raw_text if not file_contents else resume_text.strip(),
+        filename=file.filename if file and file.filename else "resume.txt",
+        file_bytes=file_contents,
+    )
 
-    # 2. Extract detected skills & Match Official Curriculum from courses.csv
+    # 2. Separate Multi-Signal Resume Classification & Validation
+    is_valid_resume = bool(context_parsed_payload.get("allow_autofill"))
+    is_complete_resume = is_valid_resume
+    warning_msg = context_parsed_payload.get("warning_message") or ""
+    missing_sections = context_parsed_payload.get("missing_fields") or []
+    if not is_valid_resume:
+        is_valid_resume, is_complete_resume, fallback_warn, fallback_missing = validate_resume_document(raw_text)
+        if not warning_msg:
+            warning_msg = fallback_warn
+        if fallback_missing:
+            missing_sections = fallback_missing
+
+    # 3. Extract detected skills & Match Official Curriculum from courses.csv
     detected_skills = extract_resume_skills(raw_text)
     curriculum_alignment = curriculum_engine.match_resume_to_curriculum(raw_text, detected_skills)
     matched_course = curriculum_alignment.get("matched_course") if curriculum_alignment else None
@@ -1557,6 +1500,9 @@ async def analyze_resume(
             is_complete_resume=False,
             missing_sections=missing_sections,
             warning_message=warning_msg,
+            document_type=context_parsed_payload.get("document_type"),
+            allow_autofill=False,
+            context_parsed=context_parsed_payload,
             predicted_domain="Invalid Document / Non-Resume File",
             domain_icon="⚠️",
             domain_description="The uploaded document could not be verified as a valid complete resume.",
@@ -1654,15 +1600,21 @@ async def analyze_resume(
                 "text": f"🎓 Syllabus Alignment: Profile matched to '{mc.get('course_name')}' ({mc.get('course_level')} - {mc.get('category')}) with {cs}% core subject evidence ({curriculum_alignment.get('mastered_count', 0)} verified subjects)."
             })
 
-    roadmap_dict_list = [{"title": r.title, "category": r.category, "desc": r.description, "impact": r.impact} for r in roadmap]
+    roadmap_dict_list = [
+        {
+            "title": getattr(r, "title", None) or getattr(r, "topic", ""),
+            "category": getattr(r, "category", ""),
+            "desc": getattr(r, "description", None) or getattr(r, "recommendation", ""),
+            "impact": getattr(r, "impact", ""),
+        }
+        for r in roadmap
+    ]
     jobs_dict_list = [{"title": j.title, "match_score": j.match_score, "reason": j.reason, "matched_skills": j.matched_skills, "missing_skills": j.missing_skills} for j in suggested_jobs]
 
     taxonomy_result = classify_candidate_taxonomy(extract_verbatim_facts(raw_text), raw_text, matched_course)
     competency_result = audit_competency_gaps(extract_verbatim_facts(raw_text), taxonomy_result, raw_text)
     precision_manual = generate_precision_study_manual(taxonomy_result, competency_result)
     typeset_manual = compile_typeset_study_manual(taxonomy_result, competency_result, precision_manual)
-
-    context_parsed_payload = parse_and_embed_resume(raw_text, filename=file.filename if file and file.filename else "resume.txt")
 
     return AnalysisResult(
         is_valid_resume=is_valid_resume and is_complete_resume,

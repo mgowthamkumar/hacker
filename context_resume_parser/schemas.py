@@ -139,6 +139,9 @@ class StructuredCandidate(BaseModel):
     github: ExtractedField = Field(
         default_factory=lambda: ExtractedField(field_category="github_profile")
     )
+    leetcode: ExtractedField = Field(
+        default_factory=lambda: ExtractedField(field_category="leetcode_profile")
+    )
 
 
 class StructuredResumeParseResult(BaseModel):
@@ -146,14 +149,21 @@ class StructuredResumeParseResult(BaseModel):
 
     document_type: DocumentType
     allow_autofill: bool
+    classification_status: str = "verified"
     document_type_evidence: str
+    classification_evidence: List[str] = Field(default_factory=list)
     document_type_confidence: float = Field(ge=0.0, le=1.0)
     candidate: StructuredCandidate
     education: List[EducationEntry] = Field(default_factory=list)
     skills: List[SkillEntry] = Field(default_factory=list)
+    soft_skills: List[str] = Field(default_factory=list)
     experience: List[ExperienceEntry] = Field(default_factory=list)
     projects: List[ProjectEntry] = Field(default_factory=list)
     certifications: List[CertificationEntry] = Field(default_factory=list)
+    achievements: List[str] = Field(default_factory=list)
+    languages: List[str] = Field(default_factory=list)
+    interests: List[str] = Field(default_factory=list)
     missing_fields: List[str] = Field(default_factory=list)
     excluded_entities: List[ExcludedEntity] = Field(default_factory=list)
     document_structure: Dict[str, Any] = Field(default_factory=dict)
+    pipeline_stages: Dict[str, Any] = Field(default_factory=dict)

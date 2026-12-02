@@ -24,6 +24,7 @@ from .validators import (
     is_role_based_non_candidate_email,
     validate_email_syntax,
     validate_github_candidate,
+    validate_leetcode_candidate,
     validate_linkedin_candidate,
     validate_phone_candidate,
     validate_skill_in_context,
@@ -159,6 +160,8 @@ def _extract_name_from_line_segment(
         "india", "usa", "uk", "canada", "germany", "australia", "singapore",
         "bangalore", "bengaluru", "chennai", "hyderabad", "mumbai", "delhi", "new delhi",
         "pune", "kolkata", "noida", "gurgaon", "gurugram", "coimbatore", "madurai",
+        "tiruppur", "tirupur", "salem", "erode", "trichy", "tiruchirappalli", "vellore", "kochi",
+        "jaipur", "ahmedabad", "surat", "lucknow", "indore", "bhopal", "chandigarh",
         "new york", "san francisco", "seattle", "austin", "boston", "chicago", "london",
         "toronto", "california", "texas", "karnataka", "tamil nadu", "maharashtra",
         "telangana", "kerala", "remote", "street", "road", "nagar", "avenue", "lane",
@@ -313,20 +316,25 @@ def extract_candidate_name_contextual(
                     continue
                 if URL_REGEX.search(txt) and "|" not in txt:
                     continue
-                if re.match(r"^(?:email|e-mail|phone|mobile|tel|dob|date\s+of\s+birth|github|linkedin|location|address)\s*[:\-]", txt, re.IGNORECASE):
+                if re.match(r"^(?:email|e-mail|phone|mobile|tel|dob|date\s+of\s+birth|github|linkedin|leetcode|location|address)\s*[:\-]", txt, re.IGNORECASE):
                     continue
+
+                # Also treat contact section right below header as contact support
+                effective_contact_support = has_contact_support or (
+                    prio == 2 and any(s.section_type == "contact" and _section_has_contact_support(s.lines) for s in doc.sections)
+                )
 
                 cand = _extract_name_from_line_segment(txt, spacy_gpes=spacy_gpes)
                 if cand:
                     in_spacy = cand.lower() in spacy_persons or any(w in spacy_persons for w in cand.lower().split())
                     # Strong if in header/contact with contact details nearby OR top header line supported by NER/morphology
-                    strength = "strong" if (has_contact_support or ln.line_index <= 2) else "incomplete"
-                    checks = ["position:header_or_contact", f"contact_support:{has_contact_support}"]
+                    strength = "strong" if (effective_contact_support or ln.line_index <= 2) else "incomplete"
+                    checks = ["position:header_or_contact", f"contact_support:{effective_contact_support}"]
                     if in_spacy:
                         checks.append("spacy_ner:PERSON")
                     ev = (
                         f"Appears in {ln.section_name} alongside candidate contact details: '{txt}'"
-                        if has_contact_support
+                        if effective_contact_support
                         else f"Appears at top of {ln.section_name}: '{txt}'"
                     )
                     add_candidate(cand, ln.section_name, ev, strength, prio, checks)
@@ -761,8 +769,8 @@ def extract_candidate_phone_contextual(
 
 def extract_dob_location_social(
     doc: DocumentStructure, ner_entities: Dict[str, List[Tuple[str, str]]]
-) -> Tuple[ExtractedField, ExtractedField, ExtractedField, ExtractedField]:
-    """Extract DOB, location, LinkedIn, and GitHub with provenance and verification."""
+) -> Tuple[ExtractedField, ExtractedField, ExtractedField, ExtractedField, ExtractedField]:
+    """Extract DOB, location, LinkedIn, GitHub, and optional LeetCode with provenance and verification."""
     if not doc.allow_autofill:
         blocked = lambda cat: ExtractedField(
             value=None,
@@ -773,7 +781,13 @@ def extract_dob_location_social(
             status="blocked_non_resume",
             auto_prefill=False,
         )
-        return blocked("date_of_birth"), blocked("location"), blocked("linkedin_profile"), blocked("github_profile")
+        return (
+            blocked("date_of_birth"),
+            blocked("location"),
+            blocked("linkedin_profile"),
+            blocked("github_profile"),
+            blocked("leetcode_profile"),
+        )
 
     # 1. DOB
     dob_field = ExtractedField(field_category="date_of_birth")
@@ -804,12 +818,12 @@ def extract_dob_location_social(
         if dob_field.value:
             break
 
-    # 2. Location (Header / Contact Info / GPE)
+    # 2. Location (Explicit Label -> City, State/Country in Header/Contact -> spaCy GPE)
     loc_field = ExtractedField(field_category="location")
     for ln in doc.lines:
         if ln.section_type not in {"header", "contact", "signature"}:
             continue
-        m = re.search(r"\b(?:location|address|city|residing\s+at)\b\s*[:\-]\s*([^|\n]+)", ln.text, re.IGNORECASE)
+        m = re.search(r"\b(?:location|address|city|residing\s+at|based\s+in)\b\s*[:\-]\s*([^|\n]+)", ln.text, re.IGNORECASE)
         if m:
             loc_val = m.group(1).strip().rstrip(".,;")
             if 2 <= len(loc_val) <= 80:
@@ -825,12 +839,51 @@ def extract_dob_location_social(
                     validation_checks=["location:explicit_label"],
                 )
                 break
+
+    if not loc_field.value:
+        city_state_re = re.compile(
+            r"^[A-Z][A-Za-z.\s]{1,28},\s*[A-Z][A-Za-z.\s]{1,32}(?:,\s*[A-Za-z.\s]{2,25})?(?:\s*[-–]\s*\d{5,6})?\.?$"
+        )
+        non_loc_kws = (
+            "b.tech", "bachelor", "master", "diploma", "cgpa", "gpa", "engineer", "developer",
+            "intern", "student", "python", "java", "react", "university", "college", "institute", "school",
+        )
+        for ln in doc.lines:
+            if ln.section_type not in {"header", "contact"} or ln.block_type == "heading":
+                continue
+            segs = [s.strip() for s in re.split(r"\s*\|\s*|\s+•\s+", ln.text) if s.strip()]
+            for seg in segs:
+                if "@" in seg or URL_REGEX.search(seg):
+                    continue
+                if re.search(r"\d{5,}", seg):
+                    # Allow only if looks like PIN code alongside comma
+                    if "," not in seg:
+                        continue
+                seg_clean = seg.lstrip("•-*📍 ").strip().rstrip(".,;")
+                if not seg_clean or any(k in seg_clean.lower() for k in non_loc_kws):
+                    continue
+                if city_state_re.match(seg_clean):
+                    loc_field = ExtractedField(
+                        value=seg_clean,
+                        field_category="location",
+                        evidence=f"Location formatted 'City, State/Country' in {ln.section_name}: '{ln.text}'",
+                        source_section=ln.section_name,
+                        confidence=0.90,
+                        confidence_level="high",
+                        status="verified",
+                        auto_prefill=True,
+                        validation_checks=["location:city_state_pattern", f"section:{ln.section_type}"],
+                    )
+                    break
+            if loc_field.value:
+                break
+
     if not loc_field.value:
         header_text = "\n".join(ln.text for ln in doc.lines if ln.section_type in {"header", "contact"})
         for gpe_text, gpe_sent in ner_entities.get("GPE", []):
             if gpe_text in header_text and 2 <= len(gpe_text) <= 45 and not any(k in gpe_text.lower() for k in ORG_OR_SCHOOL_HINTS):
                 loc_field = ExtractedField(
-                    value=gpe_text,
+                    value=gpe_text.rstrip(".,;"),
                     field_category="location",
                     evidence=f"Detected geographic entity '{gpe_text}' in Resume Header/Contact block.",
                     source_section="Resume Header",
@@ -842,24 +895,43 @@ def extract_dob_location_social(
                 )
                 break
 
+    # Pre-merge contiguous wrapped URL lines inside Header/Contact
+    merged_social_lines: List[Tuple[str, str, str]] = []  # (text, section_type, section_name)
+    idx = 0
+    while idx < len(doc.lines):
+        ln = doc.lines[idx]
+        txt = ln.text
+        if (
+            ln.section_type in {"header", "contact"}
+            and idx + 1 < len(doc.lines)
+            and doc.lines[idx + 1].section_type in {"header", "contact"}
+            and re.search(r"(?:github\.com|linkedin\.com/in|leetcode\.com(?:/u)?)/$", txt.strip(), re.IGNORECASE)
+            and not EMAIL_REGEX.search(doc.lines[idx + 1].text)
+            and " " not in doc.lines[idx + 1].text.strip()
+        ):
+            txt = txt.strip() + doc.lines[idx + 1].text.strip()
+            idx += 1
+        merged_social_lines.append((txt, ln.section_type, ln.section_name))
+        idx += 1
+
     # 3. LinkedIn (only candidate profile URL, never employer /company/ pages or references)
     li_field = ExtractedField(field_category="linkedin_profile")
-    for ln in doc.lines:
-        if ln.section_type in {"references", "job_posting"}:
+    for txt, sec_type, sec_name in merged_social_lines:
+        if sec_type in {"references", "job_posting"}:
             continue
-        if NON_CANDIDATE_PERSON_CUES.search(ln.text):
+        if NON_CANDIDATE_PERSON_CUES.search(txt):
             continue
-        li_url = validate_linkedin_candidate(ln.text)
+        li_url = validate_linkedin_candidate(txt)
         if li_url:
-            is_full = "linkedin.com/in/" in ln.text.lower()
-            in_header = ln.section_type in {"header", "contact", "signature"}
+            is_full = "linkedin.com/in/" in txt.lower()
+            in_header = sec_type in {"header", "contact", "signature"}
             strength = "strong" if (is_full or in_header) else "incomplete"
             conf_lvl, conf_score = confidence_from_rubric(True, strength)
             li_field = ExtractedField(
                 value=li_url,
                 field_category="linkedin_profile",
-                evidence=f"Personal LinkedIn profile in {ln.section_name}: '{ln.text}'",
-                source_section=ln.section_name,
+                evidence=f"Personal LinkedIn profile in {sec_name}: '{txt}'",
+                source_section=sec_name,
                 confidence=conf_score,
                 confidence_level=conf_lvl,
                 status="verified" if conf_lvl == "high" else "needs_verification",
@@ -868,26 +940,25 @@ def extract_dob_location_social(
             )
             break
 
-    # 4. GitHub (prefer header/contact; exclude project repo URLs when extracting profile URL unless it's the user's handle)
+    # 4. GitHub (prefer header/contact; exclude project repo URLs unless labeled or in header/contact)
     gh_field = ExtractedField(field_category="github_profile")
-    for ln in doc.lines:
-        if ln.section_type in {"references", "job_posting"}:
+    for txt, sec_type, sec_name in merged_social_lines:
+        if sec_type in {"references", "job_posting"}:
             continue
-        if NON_CANDIDATE_PERSON_CUES.search(ln.text):
+        if NON_CANDIDATE_PERSON_CUES.search(txt):
             continue
-        # Only match header/contact or explicit "GitHub:" line for candidate GitHub profile
-        if ln.section_type in {"header", "contact"} or re.search(r"\bgithub\b\s*[:\-]", ln.text, re.IGNORECASE):
-            gh_url = validate_github_candidate(ln.text)
+        if sec_type in {"header", "contact"} or re.search(r"\bgithub\b\s*[:\-]", txt, re.IGNORECASE):
+            gh_url = validate_github_candidate(txt)
             if gh_url:
-                in_header = ln.section_type in {"header", "contact"}
-                is_full = "github.com/" in ln.text.lower()
+                in_header = sec_type in {"header", "contact"}
+                is_full = "github.com/" in txt.lower()
                 strength = "strong" if (in_header or is_full) else "incomplete"
                 conf_lvl, conf_score = confidence_from_rubric(True, strength)
                 gh_field = ExtractedField(
                     value=gh_url,
                     field_category="github_profile",
-                    evidence=f"GitHub profile in {ln.section_name}: '{ln.text}'",
-                    source_section=ln.section_name,
+                    evidence=f"GitHub profile in {sec_name}: '{txt}'",
+                    source_section=sec_name,
                     confidence=conf_score,
                     confidence_level=conf_lvl,
                     status="verified" if conf_lvl == "high" else "needs_verification",
@@ -896,7 +967,34 @@ def extract_dob_location_social(
                 )
                 break
 
-    return dob_field, loc_field, li_field, gh_field
+    # 5. LeetCode (optional — extracted ONLY when explicitly present in resume)
+    lc_field = ExtractedField(field_category="leetcode_profile")
+    for txt, sec_type, sec_name in merged_social_lines:
+        if sec_type in {"references", "job_posting"}:
+            continue
+        if NON_CANDIDATE_PERSON_CUES.search(txt):
+            continue
+        if sec_type in {"header", "contact", "achievements"} or "leetcode.com" in txt.lower() or re.search(r"\bleetcode\b\s*[:\-]", txt, re.IGNORECASE):
+            lc_url = validate_leetcode_candidate(txt)
+            if lc_url:
+                in_header = sec_type in {"header", "contact"}
+                is_full = "leetcode.com/" in txt.lower()
+                strength = "strong" if (in_header or is_full) else "incomplete"
+                conf_lvl, conf_score = confidence_from_rubric(True, strength)
+                lc_field = ExtractedField(
+                    value=lc_url,
+                    field_category="leetcode_profile",
+                    evidence=f"LeetCode profile in {sec_name}: '{txt}'",
+                    source_section=sec_name,
+                    confidence=conf_score,
+                    confidence_level=conf_lvl,
+                    status="verified" if conf_lvl == "high" else "needs_verification",
+                    auto_prefill=(conf_lvl == "high"),
+                    validation_checks=["url:leetcode_profile"],
+                )
+                break
+
+    return dob_field, loc_field, li_field, gh_field, lc_field
 
 
 def _parse_degree_and_department(text: str) -> Tuple[Optional[str], Optional[str]]:
@@ -928,7 +1026,7 @@ def _extract_institution_from_text(text: str) -> Optional[str]:
         seg_lower = seg.lower()
         if any(re.search(rf"\b{re.escape(kw)}\b", seg_lower) for kw in EDU_INSTITUTION_KWS):
             # Strip trailing year/CGPA from institution string
-            cleaned = re.sub(r"\b(?:20\d{2}|19\d{2})\b.*$", "", seg).strip(" ,-|()")
+            cleaned = re.sub(r"\b(?:20\d{2}|19\d{2})\b.*$", "", seg).strip(" ,-|().")
             if cleaned:
                 return cleaned
     return None
@@ -981,11 +1079,21 @@ def extract_education_contextual(doc: DocumentStructure) -> List[EducationEntry]
 
         for blk in blocks:
             combined = " | ".join(ln.text.lstrip("•-* ").strip() for ln in blk)
+            combined = re.sub(r"\s*[-–]\s*\|\s*", " - ", combined)
+            combined = re.sub(r"\s+\bin\s*\|\s*", " in ", combined, flags=re.IGNORECASE)
             degree, department = _parse_degree_and_department(combined)
             institution = _extract_institution_from_text(combined)
             yr_match = re.findall(r"\b((?:19|20)\d{2}(?:\s*[-–]\s*(?:(?:19|20)\d{2}|present|expected))?)\b", combined, re.IGNORECASE)
             grad_year = yr_match[-1].strip() if yr_match else None
-            cgpa_match = re.search(r"\b(?:cgpa|gpa|percentage|score)\s*[:\-]?\s*(\d{1,3}(?:\.\d{1,2})?(?:\s*/\s*(?:10|4(?:\.0)?)|%)?)", combined, re.IGNORECASE)
+            cgpa_match = re.search(
+                r"\b(?:cgpa|gpa|percentage|score)\s*(?::|-|\|)?\s*(\d{1,3}(?:\.\d{1,2})?(?:\s*/\s*(?:10|4(?:\.0)?)|%)?)",
+                combined,
+                re.IGNORECASE,
+            ) or re.search(
+                r"\b(\d{1,2}(?:\.\d{1,2})?(?:\s*/\s*(?:10|4(?:\.0)?))?)\s*(?:cgpa|gpa)\b",
+                combined,
+                re.IGNORECASE,
+            )
             cgpa = cgpa_match.group(1).strip() if cgpa_match else None
             if not cgpa:
                 pct_m = re.search(r"\b(\d{2}(?:\.\d{1,2})?%)\b", combined)
@@ -1230,35 +1338,52 @@ def extract_projects_contextual(
                     )
                 ]
 
-        # Group project title + its description/bullets
+        # Group project title + its description/bullets without falsely splitting wrapped prose
         action_verb_start = re.compile(
-            r"^(?:built|developed|designed|implemented|engineered|created|architected|integrated|deployed|automated|optimized|reduced|increased|managed|led|trained|evaluated|utilized|used)\b",
+            r"^(?:built|developed|designed|implemented|engineered|created|architected|integrated|deployed|automated|optimized|reduced|increased|managed|led|trained|evaluated|utilized|used|enabled|powered|provides|uses)\b",
             re.IGNORECASE,
         )
+        proj_font_sizes = sorted(ln.font_size for ln in content_lines if getattr(ln, "font_size", 0.0) > 0)
+        body_font = proj_font_sizes[len(proj_font_sizes) // 2] if proj_font_sizes else 0.0
         proj_blocks: List[List[DocumentLine]] = []
         cur: List[DocumentLine] = []
+        prev_ended_sentence = True
         for ln in content_lines:
             txt = ln.text.strip()
             stripped = txt.lstrip("•-*0123456789.) ").strip()
-            starts_with_action = ln.block_type == "bullet" and bool(action_verb_start.match(stripped)) and ":" not in stripped.split("http")[0]
+            words_list = stripped.split()
+            starts_lower = bool(stripped and stripped[0].islower())
+            starts_with_action = bool(action_verb_start.match(stripped)) and ":" not in stripped.split("http")[0]
+            is_sub_meta = bool(re.match(r"^(?:tech(?:\s*stack)?|technologies|tools|stack|github|demo|link|url|description)\s*[:\-]", stripped, re.IGNORECASE))
+            is_heading_styled = bool(getattr(ln, "is_bold", False) or (body_font > 0 and getattr(ln, "font_size", 0.0) > body_font + 0.5))
+            cap_words = sum(1 for w in words_list if w and w[0].isupper())
+            looks_like_standalone_title = (
+                ln.block_type != "bullet"
+                and not starts_lower
+                and not stripped.endswith(".")
+                and 2 <= len(words_list) <= 8
+                and cap_words >= max(2, int(0.6 * len(words_list)))
+                and (prev_ended_sentence or is_heading_styled)
+            )
             is_title_like = (
-                not starts_with_action
+                not is_sub_meta
+                and not starts_with_action
                 and (
                     ":" in stripped.split("http")[0]
                     or " | " in stripped
                     or " - " in stripped[:60]
-                    or (ln.block_type != "bullet" and len(stripped.split()) <= 10 and not stripped.endswith("."))
-                    or bool(re.match(r"^(?:\d+[.)]|•|-)\s+[A-Z0-9][^.]{2,70}(?::|\s[-–|]\s)", txt))
+                    or bool(re.match(r"^(?:\d+[.)]|•|-)\s+[A-Z0-9][^.]{2,70}(?::|\s[-–|]\s|$)", txt))
+                    or looks_like_standalone_title
+                    or (is_heading_styled and 1 <= len(words_list) <= 10 and not starts_lower and not stripped.endswith("."))
                 )
             )
-            # Treat tech-stack / github sub-bullets as belonging to current project
-            is_sub_meta = bool(re.match(r"^(?:tech(?:\s*stack)?|technologies|tools|stack|github|demo|link|url|description)\s*[:\-]", stripped, re.IGNORECASE))
 
-            if is_title_like and not is_sub_meta and cur:
+            if is_title_like and cur:
                 proj_blocks.append(cur)
                 cur = [ln]
             else:
                 cur.append(ln)
+            prev_ended_sentence = stripped.endswith((".", "!", ")")) or ln.block_type == "bullet"
         if cur:
             proj_blocks.append(cur)
 
@@ -1366,4 +1491,38 @@ def extract_certifications_contextual(doc: DocumentStructure) -> List[Certificat
                     )
                 )
 
-    return certs[:12]
+    return certs
+
+
+def extract_additional_sections_contextual(doc: DocumentStructure) -> Dict[str, List[str]]:
+    """Extract Soft Skills, Achievements, Languages, and Hobbies/Interests from dedicated resume sections."""
+    out: Dict[str, List[str]] = {
+        "soft_skills": [],
+        "achievements": [],
+        "languages": [],
+        "interests": [],
+    }
+    if not doc.allow_autofill:
+        return out
+
+    seen: Dict[str, Set[str]] = {k: set() for k in out}
+
+    for sec in doc.sections:
+        if sec.section_type not in out:
+            continue
+        split_on_commas = sec.section_type in {"soft_skills", "languages", "interests"}
+        for ln in sec.lines:
+            if ln.block_type == "heading" and ":" not in ln.text:
+                continue
+            txt = ln.text.split(":", 1)[1].strip() if ln.block_type == "heading" and ":" in ln.text else ln.text
+            sep_pat = r"\s*[,|/•]\s*|\n" if split_on_commas else r"\s*\|\s*|\n"
+            for part in re.split(sep_pat, txt):
+                clean = part.lstrip("•-*0123456789.) ").strip().rstrip(".")
+                if not clean or len(clean) < 2:
+                    continue
+                low = clean.lower()
+                if low not in seen[sec.section_type]:
+                    seen[sec.section_type].add(low)
+                    out[sec.section_type].append(clean)
+
+    return {k: v[:15] for k, v in out.items()}
