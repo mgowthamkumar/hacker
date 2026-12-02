@@ -16,6 +16,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.get("/")
+def home():
+    return {
+        "status": "success",
+        "message": "Backend is running successfully on Railway"
+    }
+
+
 # 1. Knowledge Base
 raw_documents = [
     "User Alice joined in 2023. Her email is alice@example.com and she is an Admin.",

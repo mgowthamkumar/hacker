@@ -26,6 +26,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.get("/")
+def home():
+    return {
+        "status": "success",
+        "message": "Backend is running successfully on Railway"
+    }
+
+
 # ---------------------------------------------------------
 # STEP 1: Global Storage & Embedding Model Initialization
 # ---------------------------------------------------------
