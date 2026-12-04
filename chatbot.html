@@ -44,55 +44,26 @@
 
     body {
       background-color: var(--bg-dark);
+      background-image:
+        radial-gradient(ellipse 80% 50% at 15% 0%, rgba(56, 189, 248, 0.08), transparent 60%),
+        radial-gradient(ellipse 70% 50% at 85% 100%, rgba(168, 85, 247, 0.07), transparent 60%);
       color: var(--text-main);
-      min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
       flex-direction: column;
       overflow-x: hidden;
       position: relative;
     }
 
-    /* 3D Canvas Background */
-    #bg3dCanvas {
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 100vw;
-      height: 100vh;
-      z-index: 0;
-      pointer-events: none;
-      opacity: 0.5;
-    }
-
-    /* Ambient Glow Blobs */
+    /* Static Clean Canvas Fallback (animations disabled for steady UI) */
+    #bg3dCanvas,
     .ambient-glow {
-      position: fixed;
-      border-radius: 50%;
-      filter: blur(120px);
-      pointer-events: none;
-      z-index: 0;
-      opacity: 0.22;
-      animation: pulseGlow 12s ease-in-out infinite alternate;
-    }
-    .glow-1 {
-      width: 600px;
-      height: 600px;
-      background: radial-gradient(circle, var(--primary), transparent);
-      top: -200px;
-      left: -150px;
-    }
-    .glow-2 {
-      width: 500px;
-      height: 500px;
-      background: radial-gradient(circle, var(--accent-purple), transparent);
-      bottom: -150px;
-      right: -100px;
-      animation-delay: -6s;
+      display: none;
     }
 
-    @keyframes pulseGlow {
-      0% { transform: scale(1) translate(0, 0); }
-      100% { transform: scale(1.15) translate(40px, -30px); }
+    :is(a, button, input, textarea, select, [tabindex]):focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
     }
 
     /* HEADER NAVIGATION */
@@ -142,7 +113,6 @@
 
     nav a:hover, nav a.active {
       color: var(--primary);
-      transform: translateY(-1px);
     }
 
     .nav-actions {
@@ -155,32 +125,34 @@
       border: 1px solid var(--card-border);
       background: rgba(255, 255, 255, 0.05);
       color: var(--text-main);
+      min-height: 44px;
       padding: 8px 16px;
       border-radius: 10px;
       font-weight: 600;
       font-size: 0.88rem;
       cursor: pointer;
       text-decoration: none;
+      display: inline-flex;
+      align-items: center;
       backdrop-filter: blur(10px);
-      transition: all 0.25s var(--ease-out);
+      transition: border-color 0.2s var(--ease-out), color 0.2s var(--ease-out);
     }
 
     .btn-nav:hover {
       border-color: var(--primary);
       color: var(--primary);
-      box-shadow: 0 0 15px var(--primary-glow);
     }
 
     .btn-nav-primary {
-      background: linear-gradient(135deg, #0284c7 0%, #a855f7 100%);
+      background: linear-gradient(135deg, #0284c7 0%, #6366f1 100%);
       color: #fff;
       border: none;
-      box-shadow: 0 4px 15px rgba(168, 85, 247, 0.35);
+      box-shadow: 0 4px 14px rgba(2, 132, 199, 0.28);
     }
 
     .btn-nav-primary:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 8px 25px rgba(168, 85, 247, 0.5);
+      filter: brightness(1.07);
+      box-shadow: 0 6px 18px rgba(56, 189, 248, 0.35);
     }
 
     /* MAIN CONTENT */
@@ -207,8 +179,6 @@
       box-shadow: var(--shadow-3d);
       height: fit-content;
       backdrop-filter: blur(20px);
-      transform-style: preserve-3d;
-      perspective: 1000px;
     }
 
     .chat-header h2 {
@@ -237,28 +207,29 @@
     textarea.ai-input {
       width: 100%;
       height: 110px;
-      padding: 16px;
+      padding: 14px 16px;
       border-radius: var(--radius-md);
       border: 1px solid var(--card-border);
-      background: rgba(15, 23, 42, 0.8);
+      background: rgba(15, 23, 42, 0.85);
       color: var(--text-main);
-      font-size: 0.95rem;
-      outline: none;
-      resize: none;
+      font-size: max(1rem, 16px);
+      resize: vertical;
       backdrop-filter: blur(10px);
-      transition: border-color 0.25s, box-shadow 0.25s;
+      transition: border-color 0.2s, box-shadow 0.2s;
     }
 
     textarea.ai-input:focus {
+      outline: none;
       border-color: var(--primary);
-      box-shadow: 0 0 20px var(--primary-glow);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
     }
 
     .btn-ask {
-      padding: 14px;
+      min-height: 46px;
+      padding: 13px 16px;
       border: none;
       border-radius: var(--radius-md);
-      background: linear-gradient(135deg, #0284c7 0%, #a855f7 100%);
+      background: linear-gradient(135deg, #0284c7 0%, #6366f1 100%);
       color: #fff;
       font-weight: 700;
       font-size: 1rem;
@@ -267,13 +238,13 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      transition: all 0.3s var(--ease-out);
-      box-shadow: 0 4px 20px rgba(2, 132, 199, 0.35);
+      transition: filter 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
+      box-shadow: 0 4px 16px rgba(2, 132, 199, 0.28);
     }
 
     .btn-ask:hover {
-      transform: translateY(-2px) scale(1.02);
-      box-shadow: 0 8px 25px rgba(168, 85, 247, 0.5);
+      filter: brightness(1.07);
+      box-shadow: 0 6px 20px rgba(56, 189, 248, 0.35);
     }
 
     /* QUICK PROMPT CHIPS */
@@ -295,21 +266,21 @@
       background: rgba(15, 23, 42, 0.8);
       border: 1px solid var(--card-border);
       color: var(--text-main);
-      padding: 7px 14px;
+      min-height: 40px;
+      padding: 8px 14px;
       border-radius: 20px;
-      font-size: 0.82rem;
+      font-size: 0.84rem;
       font-weight: 600;
       cursor: pointer;
       backdrop-filter: blur(10px);
-      transition: all 0.25s var(--ease-out);
+      transition: background 0.2s, border-color 0.2s, color 0.2s;
     }
 
     .chip:hover, .chip.active {
       border-color: var(--primary);
       color: var(--primary);
       background: rgba(56, 189, 248, 0.15);
-      box-shadow: 0 0 15px rgba(56, 189, 248, 0.2);
-      transform: translateY(-1px);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.18);
     }
 
     /* JOBS DISPLAY LIST */
@@ -326,17 +297,13 @@
       padding: 14px 20px;
       border-radius: var(--radius-md);
       font-weight: 600;
-      font-size: 0.95rem;
+      font-size: 0.92rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
       backdrop-filter: blur(12px);
-      animation: pulseBanner 2s ease-in-out infinite alternate;
-    }
-
-    @keyframes pulseBanner {
-      0% { box-shadow: 0 0 10px rgba(56, 189, 248, 0.1); }
-      100% { box-shadow: 0 0 25px rgba(56, 189, 248, 0.3); }
     }
 
     .job-card {
@@ -349,16 +316,13 @@
       gap: 16px;
       position: relative;
       backdrop-filter: blur(16px);
-      transition: all 0.35s var(--ease-out);
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
-      transform-style: preserve-3d;
-      perspective: 1000px;
+      transition: border-color 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
     }
 
     .job-card:hover {
       border-color: var(--primary);
-      transform: translateY(-4px) scale(1.01);
-      box-shadow: 0 15px 35px rgba(56, 189, 248, 0.2);
+      box-shadow: 0 12px 30px rgba(56, 189, 248, 0.16);
     }
 
     .card-top {
@@ -488,9 +452,10 @@
     }
 
     .btn-apply-autohire {
+      min-height: 44px;
       padding: 10px 18px;
       border-radius: 10px;
-      background: linear-gradient(135deg, #0284c7 0%, #a855f7 100%);
+      background: linear-gradient(135deg, #0284c7 0%, #6366f1 100%);
       border: none;
       color: #ffffff;
       font-weight: 700;
@@ -499,13 +464,13 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      transition: all 0.25s var(--ease-out);
-      box-shadow: 0 4px 15px rgba(168, 85, 247, 0.3);
+      transition: filter 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
+      box-shadow: 0 4px 14px rgba(2, 132, 199, 0.28);
     }
 
     .btn-apply-autohire:hover {
-      transform: translateY(-1px);
-      box-shadow: 0 8px 25px rgba(168, 85, 247, 0.5);
+      filter: brightness(1.07);
+      box-shadow: 0 6px 20px rgba(56, 189, 248, 0.35);
     }
 
     .status-message {
@@ -607,6 +572,32 @@
     @media (max-width: 900px) {
       .container {
         grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 768px) {
+      header {
+        width: calc(100% - 24px);
+        padding: 14px 0;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      nav {
+        order: 3;
+        width: 100%;
+        flex-wrap: wrap;
+        gap: 12px 16px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      .container {
+        width: calc(100% - 24px);
+        margin: 18px auto 36px auto;
+        gap: 20px;
+      }
+      .chat-panel,
+      .job-card {
+        padding: 18px;
       }
     }
   </style>
@@ -764,71 +755,7 @@
   </div>
 
   <script>
-    // 1. Canvas 3D Particle Animation
-    (function init3DCanvas() {
-        const canvas = document.getElementById("bg3dCanvas");
-        if (!canvas) return;
-        const ctx = canvas.getContext("2d");
-        let width = (canvas.width = window.innerWidth);
-        let height = (canvas.height = window.innerHeight);
-
-        const particles = [];
-        const particleCount = Math.min(Math.floor(width / 24), 55);
-
-        for (let i = 0; i < particleCount; i++) {
-            particles.push({
-                x: Math.random() * width,
-                y: Math.random() * height,
-                vx: (Math.random() - 0.5) * 0.5,
-                vy: (Math.random() - 0.5) * 0.5,
-                radius: Math.random() * 2 + 1,
-                color: Math.random() > 0.5 ? "rgba(56, 189, 248, 0.35)" : "rgba(168, 85, 247, 0.25)"
-            });
-        }
-
-        window.addEventListener("resize", () => {
-            width = canvas.width = window.innerWidth;
-            height = canvas.height = window.innerHeight;
-        });
-
-        function animate() {
-            ctx.clearRect(0, 0, width, height);
-
-            for (let i = 0; i < particles.length; i++) {
-                const p = particles[i];
-                p.x += p.vx;
-                p.y += p.vy;
-
-                if (p.x < 0 || p.x > width) p.vx *= -1;
-                if (p.y < 0 || p.y > height) p.vy *= -1;
-
-                ctx.beginPath();
-                ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-                ctx.fillStyle = p.color;
-                ctx.fill();
-
-                for (let j = i + 1; j < particles.length; j++) {
-                    const p2 = particles[j];
-                    const dx = p.x - p2.x;
-                    const dy = p.y - p2.y;
-                    const dist = Math.sqrt(dx * dx + dy * dy);
-
-                    if (dist < 120) {
-                        ctx.beginPath();
-                        ctx.moveTo(p.x, p.y);
-                        ctx.lineTo(p2.x, p2.y);
-                        ctx.strokeStyle = `rgba(56, 189, 248, ${0.12 * (1 - dist / 120)})`;
-                        ctx.lineWidth = 0.8;
-                        ctx.stroke();
-                    }
-                }
-            }
-            requestAnimationFrame(animate);
-        }
-        animate();
-    })();
-
-    // 2. Interactive AI Logic & Display Functions
+    // Interactive AI Logic & Display Functions
     const aiPromptInput = document.getElementById("aiPromptInput");
     const askAgentBtn = document.getElementById("askAgentBtn");
     const jobsContainer = document.getElementById("jobsContainer");
@@ -1165,24 +1092,6 @@
         }
 
         jobsContainer.innerHTML += cardHTML;
-      });
-
-      // Bind 3D tilt hover to dynamically created job cards
-      document.querySelectorAll(".job-card").forEach((card) => {
-        card.addEventListener("mousemove", (e) => {
-          const rect = card.getBoundingClientRect();
-          const x = e.clientX - rect.left;
-          const y = e.clientY - rect.top;
-          const centerX = rect.width / 2;
-          const centerY = rect.height / 2;
-          const rotateX = ((y - centerY) / centerY) * -6;
-          const rotateY = ((x - centerX) / centerX) * 6;
-          card.style.transform = `perspective(1000px) rotateX(${rotateX}deg) rotateY(${rotateY}deg) scale3d(1.01, 1.01, 1.01)`;
-        });
-
-        card.addEventListener("mouseleave", () => {
-          card.style.transform = "perspective(1000px) rotateX(0deg) rotateY(0deg) scale3d(1, 1, 1)";
-        });
       });
     }
 

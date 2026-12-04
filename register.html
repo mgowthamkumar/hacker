@@ -11,11 +11,11 @@
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,wght@0,400;0,500;0,700;1,400&family=Space+Grotesk:wght@500;600;700;800&display=swap" rel="stylesheet">
     <style>
         :root {
-            --bg-dark: #070b14;
-            --card-bg: rgba(15, 23, 42, 0.82);
-            --card-border: rgba(255, 255, 255, 0.12);
+            --bg-dark: #090d16;
+            --card-bg: rgba(15, 23, 42, 0.92);
+            --card-border: rgba(148, 163, 184, 0.18);
             --primary: #38bdf8;
-            --primary-glow: rgba(56, 189, 248, 0.35);
+            --primary-glow: rgba(56, 189, 248, 0.25);
             --accent-purple: #a855f7;
             --accent-pink: #ec4899;
             --accent-yellow: #eab308;
@@ -25,18 +25,11 @@
             --cyan: #38bdf8;
             --text-main: #f8fafc;
             --text-muted: #94a3b8;
-            --radius-lg: 28px;
-            --radius-md: 14px;
-            --shadow-3d: 0 32px 80px rgba(0, 0, 0, 0.75), 0 0 45px rgba(56, 189, 248, 0.1);
+            --radius-lg: 22px;
+            --radius-md: 12px;
+            --shadow-3d: 0 24px 60px rgba(0, 0, 0, 0.55);
             --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
             --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-            *, *::before, *::after {
-                animation-duration: 0.01ms !important;
-                transition-duration: 0.01ms !important;
-            }
         }
 
         * {
@@ -47,70 +40,30 @@
         }
 
         body {
-            min-height: 100vh;
-            background-color: var(--bg-dark);
+            min-height: 100dvh;
+            background:
+                radial-gradient(ellipse 80% 45% at 15% 0%, rgba(56, 189, 248, 0.08), transparent 65%),
+                radial-gradient(ellipse 70% 45% at 85% 100%, rgba(168, 85, 247, 0.08), transparent 65%),
+                var(--bg-dark);
             color: var(--text-main);
-            padding: 40px 20px 80px;
+            padding: clamp(20px, 4vw, 40px) 16px 64px;
             position: relative;
             overflow-x: hidden;
         }
 
-        /* ── 3D Canvas Mesh Background ── */
-        #bg3dCanvas {
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100vw;
-            height: 100vh;
-            z-index: 0;
-            pointer-events: none;
-            opacity: 0.55;
-        }
-
-        /* ── Ambient Glow Blobs (Matching index.html & profile.html) ── */
+        /* Background canvas & glow blobs hidden for calm, steady workspace UI */
+        #bg3dCanvas,
         .ambient-glow {
-            position: fixed;
-            border-radius: 50%;
-            filter: blur(120px);
-            pointer-events: none;
-            z-index: 0;
-            opacity: 0.28;
-            animation: pulseGlow 12s ease-in-out infinite alternate;
-        }
-        .glow-1 {
-            width: 650px;
-            height: 650px;
-            background: radial-gradient(circle, var(--primary), transparent);
-            top: -200px;
-            left: -150px;
-        }
-        .glow-2 {
-            width: 550px;
-            height: 550px;
-            background: radial-gradient(circle, var(--accent-purple), transparent);
-            bottom: -150px;
-            right: -100px;
-            animation-delay: -6s;
+            display: none;
         }
 
-        @keyframes pulseGlow {
-            0% { transform: scale(1) translate(0, 0); }
-            100% { transform: scale(1.15) translate(40px, -30px); }
-        }
-
-        /* ── Main Container (Extended UI Width) ── */
+        /* ── Main Container (Centered & Steady) ── */
         .container {
-            width: 95%;
-            max-width: 980px;
+            width: 100%;
+            max-width: 920px;
             margin: 0 auto;
             position: relative;
             z-index: 1;
-            animation: cardEntry 0.7s var(--ease-out) both;
-        }
-
-        @keyframes cardEntry {
-            from { opacity: 0; transform: translateY(28px); }
-            to { opacity: 1; transform: translateY(0); }
         }
 
         /* ── Header ── */
@@ -231,19 +184,23 @@
         }
 
         @media (max-width: 768px) {
-            .form-row { grid-template-columns: 1fr; }
-            .form-card { padding: 32px 22px; }
-            h2 { font-size: 2.2rem; }
+            .form-row { grid-template-columns: 1fr; gap: 18px; }
+            .form-card { padding: 26px 18px; border-radius: 18px; }
+            h2 { font-size: clamp(1.75rem, 6vw, 2.2rem); }
+            .input-with-action { flex-direction: column; align-items: stretch; }
+            .btn-verify { width: 100%; justify-content: center; min-height: 46px; }
+            .resume-dropzone { padding: 20px 16px; }
+            .btn-browse-file { width: 100%; min-height: 46px; }
         }
 
-        /* ── Form Controls (Extended Sizing) ── */
-        .form-group { margin-bottom: 24px; }
+        /* ── Form Controls (Accessible & Mobile-Safe Sizing) ── */
+        .form-group { margin-bottom: 20px; }
         .form-group:last-child { margin-bottom: 0; }
 
         label {
             display: block;
-            margin-bottom: 9px;
-            font-size: 0.98rem;
+            margin-bottom: 8px;
+            font-size: 0.94rem;
             font-weight: 700;
             color: #f1f5f9;
             letter-spacing: .01em;
@@ -251,16 +208,20 @@
 
         input[type="text"], input[type="email"], input[type="tel"], input[type="date"], input[type="password"], input[type="url"], select, textarea {
             width: 100%;
-            padding: 16px 20px;
-            background: rgba(255, 255, 255, 0.05);
+            min-height: 46px;
+            padding: 12px 16px;
+            background: rgba(15, 23, 42, 0.85);
             border: 1px solid var(--card-border);
-            border-radius: 14px;
+            border-radius: 12px;
             color: var(--text-main);
-            font: 500 1.05rem "DM Sans", sans-serif;
-            transition: all 0.25s var(--ease-out);
-            outline: none;
+            font: 500 max(1rem, 16px) "DM Sans", sans-serif;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
             appearance: none;
             -webkit-appearance: none;
+        }
+        input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 2px;
         }
         input::placeholder, textarea::placeholder { color: rgba(255, 255, 255, 0.35); }
         input:focus, select:focus, textarea:focus {
@@ -346,10 +307,8 @@
             gap: 8px;
         }
         .btn-verify:hover {
-            background: linear-gradient(135deg, rgba(56, 189, 248, 0.35), rgba(168, 85, 247, 0.35));
+            background: linear-gradient(135deg, rgba(56, 189, 248, 0.32), rgba(168, 85, 247, 0.32));
             border-color: var(--primary);
-            box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
-            transform: translateY(-2px);
         }
         .btn-verify.btn-verify-linkedin {
             background: linear-gradient(135deg, rgba(10, 102, 194, 0.25), rgba(56, 189, 248, 0.25));
@@ -438,8 +397,7 @@
             background: rgba(255, 255, 255, 0.16);
             border-color: var(--primary);
             color: var(--primary);
-            box-shadow: 0 0 14px rgba(56, 189, 248, 0.35);
-            transform: translateY(-2px);
+            box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
         }
         .social-direct-link.linkedin-link {
             background: rgba(10, 102, 194, 0.2);
@@ -449,8 +407,7 @@
         .social-direct-link.linkedin-link:hover {
             background: rgba(10, 102, 194, 0.35);
             color: #fff;
-            box-shadow: 0 0 16px rgba(10, 102, 194, 0.45);
-            transform: translateY(-2px);
+            box-shadow: 0 0 12px rgba(10, 102, 194, 0.35);
         }
 
         /* ── RAG AI Resume Analyzer Dropzone (Prominent UI) ── */
@@ -514,8 +471,8 @@
             transition: all 0.25s;
         }
         .btn-browse-file:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 8px 24px rgba(56, 189, 248, 0.45);
+            filter: brightness(1.08);
+            box-shadow: 0 6px 20px rgba(56, 189, 248, 0.35);
         }
 
         /* ── RAG Processing Animated Card ── */
@@ -678,8 +635,7 @@
         }
         .repo-card:hover {
             border-color: var(--primary);
-            transform: translateY(-2px);
-            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4);
         }
         .repo-card.selected {
             border-color: var(--green);
@@ -782,12 +738,11 @@
             transform: translateX(-100%);
             transition: transform 0.6s;
         }
-        button[type="submit"]:hover::after { transform: translateX(100%); }
         button[type="submit"]:hover {
-            transform: translateY(-2px) scale(1.01);
-            box-shadow: 0 10px 35px rgba(168, 85, 247, 0.55);
+            filter: brightness(1.08);
+            box-shadow: 0 10px 28px rgba(56, 189, 248, 0.35);
         }
-        button[type="submit"]:active { transform: scale(0.98); }
+        button[type="submit"]:active { opacity: 0.92; }
 
         .footer-note {
             text-align: center;
@@ -1066,69 +1021,7 @@
         let loadedRepositories = [];
         let selectedProjects = [];
 
-        // 0. Canvas 3D Particle Mesh Background (Matching profile.html & sign-in.html)
-        (function init3DCanvas() {
-            const canvas = document.getElementById("bg3dCanvas");
-            if (!canvas) return;
-            const ctx = canvas.getContext("2d");
-            let width = (canvas.width = window.innerWidth);
-            let height = (canvas.height = window.innerHeight);
-
-            const particles = [];
-            const particleCount = Math.min(Math.floor(width / 22), 55);
-
-            for (let i = 0; i < particleCount; i++) {
-                particles.push({
-                    x: Math.random() * width,
-                    y: Math.random() * height,
-                    vx: (Math.random() - 0.5) * 0.45,
-                    vy: (Math.random() - 0.5) * 0.45,
-                    radius: Math.random() * 2 + 1,
-                    color: Math.random() > 0.5 ? "rgba(56, 189, 248, 0.35)" : "rgba(168, 85, 247, 0.25)"
-                });
-            }
-
-            window.addEventListener("resize", () => {
-                width = canvas.width = window.innerWidth;
-                height = canvas.height = window.innerHeight;
-            });
-
-            function animate() {
-                ctx.clearRect(0, 0, width, height);
-
-                for (let i = 0; i < particles.length; i++) {
-                    const p = particles[i];
-                    p.x += p.vx;
-                    p.y += p.vy;
-
-                    if (p.x < 0 || p.x > width) p.vx *= -1;
-                    if (p.y < 0 || p.y > height) p.vy *= -1;
-
-                    ctx.beginPath();
-                    ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-                    ctx.fillStyle = p.color;
-                    ctx.fill();
-
-                    for (let j = i + 1; j < particles.length; j++) {
-                        const p2 = particles[j];
-                        const dx = p.x - p2.x;
-                        const dy = p.y - p2.y;
-                        const dist = Math.sqrt(dx * dx + dy * dy);
-
-                        if (dist < 120) {
-                            ctx.beginPath();
-                            ctx.moveTo(p.x, p.y);
-                            ctx.lineTo(p2.x, p2.y);
-                            ctx.strokeStyle = `rgba(56, 189, 248, ${0.12 * (1 - dist / 120)})`;
-                            ctx.lineWidth = 0.8;
-                            ctx.stroke();
-                        }
-                    }
-                }
-                requestAnimationFrame(animate);
-            }
-            animate();
-        })();
+        // Steady workspace background (particle loop omitted to avoid cursor/scroll distraction)
 
         // Show/hide passwords
         document.getElementById("showPasswordToggle").addEventListener("change", function () {

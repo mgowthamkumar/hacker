@@ -39,79 +39,44 @@
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: "DM Sans", sans-serif; }
 
         body {
-            min-height: 100vh;
+            min-height: 100dvh;
             margin: 0;
-            display: grid;
-            place-items: center;
-            padding: 24px;
-            background-color: var(--bg-dark);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 24px 16px;
+            background:
+                radial-gradient(ellipse 80% 45% at 15% 0%, rgba(56, 189, 248, 0.08), transparent 65%),
+                radial-gradient(ellipse 70% 45% at 85% 100%, rgba(168, 85, 247, 0.08), transparent 65%),
+                var(--bg-dark);
             color: var(--text-main);
             overflow-x: hidden;
             position: relative;
         }
 
-        /* 3D Canvas Mesh Background */
-        #bg3dCanvas {
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100vw;
-            height: 100vh;
-            z-index: 0;
-            pointer-events: none;
-            opacity: 0.5;
-        }
-
-        /* Ambient Glow Blobs */
+        /* Background canvas & blobs disabled for calm, steady auth card */
+        #bg3dCanvas,
         .ambient-glow {
-            position: fixed;
-            border-radius: 50%;
-            filter: blur(120px);
-            pointer-events: none;
-            z-index: 0;
-            opacity: 0.25;
-            animation: pulseGlow 12s ease-in-out infinite alternate;
-        }
-        .glow-1 {
-            width: 550px;
-            height: 550px;
-            background: radial-gradient(circle, var(--primary), transparent);
-            top: -150px;
-            left: -100px;
-        }
-        .glow-2 {
-            width: 450px;
-            height: 450px;
-            background: radial-gradient(circle, var(--accent-purple), transparent);
-            bottom: -100px;
-            right: -80px;
-            animation-delay: -6s;
-        }
-
-        @keyframes pulseGlow {
-            0% { transform: scale(1) translate(0, 0); }
-            100% { transform: scale(1.15) translate(40px, -30px); }
+            display: none;
         }
 
         /* AUTH SHELL CARD */
         .shell {
             width: min(440px, 100%);
-            padding: 40px;
+            margin: 0 auto;
+            padding: 36px 32px;
             border-radius: var(--radius-lg);
-            background: var(--card-bg);
-            backdrop-filter: blur(24px);
-            border: 1px solid var(--card-border);
-            box-shadow: var(--shadow-3d);
+            background: rgba(15, 23, 42, 0.92);
+            border: 1px solid rgba(148, 163, 184, 0.2);
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
             position: relative;
             z-index: 1;
-            transform-style: preserve-3d;
-            perspective: 1000px;
-            transition: transform 0.4s var(--ease-out), box-shadow 0.4s;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
         }
 
         .shell:hover {
-            border-color: var(--primary);
-            box-shadow: 0 30px 60px rgba(56, 189, 248, 0.25);
+            border-color: rgba(56, 189, 248, 0.45);
         }
 
         .brand {
@@ -154,41 +119,49 @@
 
         input {
             width: 100%;
-            padding: 14px 18px;
+            min-height: 46px;
+            padding: 12px 16px;
             border: 1px solid var(--card-border);
             border-radius: var(--radius-md);
-            background: rgba(15, 23, 42, 0.8);
+            background: rgba(15, 23, 42, 0.85);
             color: var(--text-main);
-            font-size: 0.95rem;
-            outline: none;
-            backdrop-filter: blur(10px);
-            transition: border-color 0.25s, box-shadow 0.25s;
+            font-size: max(1rem, 16px);
+            transition: border-color 0.2s, box-shadow 0.2s;
         }
 
         input:focus {
+            outline: none;
             border-color: var(--primary);
-            box-shadow: 0 0 20px var(--primary-glow);
+            box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
+        }
+
+        input:focus-visible,
+        button:focus-visible,
+        a:focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 2px;
         }
 
         button[type="submit"] {
             width: 100%;
+            min-height: 48px;
             margin-top: 24px;
-            padding: 15px 20px;
+            padding: 14px 20px;
             border: none;
             border-radius: var(--radius-md);
-            background: linear-gradient(135deg, #0284c7 0%, #a855f7 100%);
+            background: linear-gradient(135deg, #0284c7 0%, #6366f1 100%);
             color: #ffffff;
             font-family: "Space Grotesk", sans-serif;
             font-weight: 700;
             font-size: 1rem;
             cursor: pointer;
-            transition: all 0.3s var(--ease-out);
-            box-shadow: 0 4px 20px rgba(168, 85, 247, 0.35);
+            transition: filter 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
+            box-shadow: 0 4px 16px rgba(2, 132, 199, 0.28);
         }
 
         button[type="submit"]:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 8px 30px rgba(168, 85, 247, 0.55);
+            filter: brightness(1.08);
+            box-shadow: 0 6px 22px rgba(56, 189, 248, 0.35);
         }
 
         .divider {
@@ -307,18 +280,17 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
+            min-height: 52px;
             padding: 11px 14px;
             background: rgba(15, 23, 42, 0.75);
             border: 1px solid var(--card-border);
             border-radius: var(--radius-md);
             cursor: pointer;
-            transition: all 0.25s var(--ease-out);
+            transition: border-color 0.2s var(--ease-out), background 0.2s var(--ease-out);
         }
         .account-card-item:hover {
             border-color: var(--primary);
             background: rgba(56, 189, 248, 0.08);
-            transform: translateY(-1px);
-            box-shadow: 0 4px 15px rgba(56, 189, 248, 0.15);
         }
         .account-card-avatar {
             width: 36px;
@@ -369,7 +341,7 @@
         }
 
         @media (max-width: 480px) {
-            .shell { padding: 28px 20px; }
+            .shell { padding: 24px 18px; }
         }
 
         /* ── Google Sign-in Multi-Profile Aesthetics ── */
@@ -397,8 +369,6 @@
         .google-account-item:hover {
             border-color: var(--primary);
             background: rgba(56, 189, 248, 0.1);
-            transform: translateY(-2px);
-            box-shadow: 0 8px 24px rgba(56, 189, 248, 0.2);
         }
         .google-avatar-wrap {
             width: 42px;
@@ -604,10 +574,10 @@
         }
 
         .otp-box:focus {
+            outline: none;
             border-color: var(--primary);
             background: rgba(15, 23, 42, 0.95);
-            box-shadow: 0 0 20px var(--primary-glow);
-            transform: translateY(-2px);
+            box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2);
         }
 
         .otp-timer {
@@ -650,7 +620,7 @@
     <div class="ambient-glow glow-1"></div>
     <div class="ambient-glow glow-2"></div>
 
-    <main class="shell 3d-card">
+    <main class="shell">
         <a class="brand" href="index.html">🤖 Auto<span>Hire AI</span></a>
 
         <!-- VIEW 1: GOOGLE-STYLE ACCOUNT CHOOSER -->
@@ -747,90 +717,7 @@
     </main>
 
     <script>
-        // 1. Canvas 3D Particle Mesh
-        (function init3DCanvas() {
-            const canvas = document.getElementById("bg3dCanvas");
-            if (!canvas) return;
-            const ctx = canvas.getContext("2d");
-            let width = (canvas.width = window.innerWidth);
-            let height = (canvas.height = window.innerHeight);
-
-            const particles = [];
-            const particleCount = Math.min(Math.floor(width / 24), 50);
-
-            for (let i = 0; i < particleCount; i++) {
-                particles.push({
-                    x: Math.random() * width,
-                    y: Math.random() * height,
-                    vx: (Math.random() - 0.5) * 0.5,
-                    vy: (Math.random() - 0.5) * 0.5,
-                    radius: Math.random() * 2 + 1,
-                    color: Math.random() > 0.5 ? "rgba(56, 189, 248, 0.35)" : "rgba(168, 85, 247, 0.25)"
-                });
-            }
-
-            window.addEventListener("resize", () => {
-                width = canvas.width = window.innerWidth;
-                height = canvas.height = window.innerHeight;
-            });
-
-            function animate() {
-                ctx.clearRect(0, 0, width, height);
-
-                for (let i = 0; i < particles.length; i++) {
-                    const p = particles[i];
-                    p.x += p.vx;
-                    p.y += p.vy;
-
-                    if (p.x < 0 || p.x > width) p.vx *= -1;
-                    if (p.y < 0 || p.y > height) p.vy *= -1;
-
-                    ctx.beginPath();
-                    ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-                    ctx.fillStyle = p.color;
-                    ctx.fill();
-
-                    for (let j = i + 1; j < particles.length; j++) {
-                        const p2 = particles[j];
-                        const dx = p.x - p2.x;
-                        const dy = p.y - p2.y;
-                        const dist = Math.sqrt(dx * dx + dy * dy);
-
-                        if (dist < 120) {
-                            ctx.beginPath();
-                            ctx.moveTo(p.x, p.y);
-                            ctx.lineTo(p2.x, p2.y);
-                            ctx.strokeStyle = `rgba(56, 189, 248, ${0.12 * (1 - dist / 120)})`;
-                            ctx.lineWidth = 0.8;
-                            ctx.stroke();
-                        }
-                    }
-                }
-                requestAnimationFrame(animate);
-            }
-            animate();
-        })();
-
-        // 2. 3D Card Perspective Tilt
-        const card = document.querySelector(".shell");
-        if (card) {
-            card.addEventListener("mousemove", (e) => {
-                const rect = card.getBoundingClientRect();
-                const x = e.clientX - rect.left;
-                const y = e.clientY - rect.top;
-                const centerX = rect.width / 2;
-                const centerY = rect.height / 2;
-                const rotateX = ((y - centerY) / centerY) * -5;
-                const rotateY = ((x - centerX) / centerX) * 5;
-                card.style.transform = `perspective(1000px) rotateX(${rotateX}deg) rotateY(${rotateY}deg) scale3d(1.01, 1.01, 1.01)`;
-            });
-
-            card.addEventListener("mouseleave", () => {
-                card.style.transform = "perspective(1000px) rotateX(0deg) rotateY(0deg) scale3d(1, 1, 1)";
-            });
-        }
-
-        // 3. Auth Handlers Logic
+        // Auth Handlers Logic
         const apiOrigin = window.AUTOHIRE_API_ORIGIN;
         const apiUrl = window.AUTOHIRE_API_URL;
         const loginMessage = document.getElementById("loginMessage");

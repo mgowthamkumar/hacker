@@ -12,7 +12,6 @@
     <link rel="manifest" href="manifest.json">
     <link rel="apple-touch-icon" href="icon-192.svg">
     <title>AutoHire | Your AI Career Launchpad</title>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="api-config.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -47,55 +46,27 @@
 
         body {
             background-color: var(--bg-dark);
+            background-image:
+                radial-gradient(ellipse 80% 50% at 15% 0%, rgba(56, 189, 248, 0.08), transparent 60%),
+                radial-gradient(ellipse 70% 50% at 85% 100%, rgba(168, 85, 247, 0.07), transparent 60%);
             color: var(--text-main);
             font-family: "DM Sans", sans-serif;
-            min-height: 100vh;
+            min-height: 100dvh;
             display: flex;
             flex-direction: column;
             overflow-x: hidden;
             position: relative;
         }
 
-        /* Three.js 3D WebGL Background Canvas */
-        #threejsCanvas {
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100vw;
-            height: 100vh;
-            z-index: 0;
-            pointer-events: none;
-        }
-
-        /* Ambient Glow Blobs */
+        /* Static Clean Canvas Fallback (WebGL / pulse animations disabled for steady UI) */
+        #threejsCanvas,
         .ambient-glow {
-            position: fixed;
-            border-radius: 50%;
-            filter: blur(120px);
-            pointer-events: none;
-            z-index: 0;
-            opacity: 0.25;
-            animation: pulseGlow 12s ease-in-out infinite alternate;
-        }
-        .glow-1 {
-            width: 600px;
-            height: 600px;
-            background: radial-gradient(circle, var(--primary), transparent);
-            top: -200px;
-            left: -150px;
-        }
-        .glow-2 {
-            width: 550px;
-            height: 550px;
-            background: radial-gradient(circle, var(--accent-purple), transparent);
-            bottom: -150px;
-            right: -100px;
-            animation-delay: -6s;
+            display: none;
         }
 
-        @keyframes pulseGlow {
-            0% { transform: scale(1) translate(0, 0); }
-            100% { transform: scale(1.15) translate(40px, -30px); }
+        :is(a, button, input, select, [tabindex]):focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 2px;
         }
 
         a {
@@ -144,13 +115,12 @@
             color: var(--text-muted);
             font-size: 0.95rem;
             font-weight: 500;
-            transition: color 0.25s, transform 0.25s;
+            transition: color 0.2s;
             position: relative;
         }
 
         nav a:hover {
             color: var(--primary);
-            transform: translateY(-1px);
         }
 
         .nav-actions {
@@ -162,10 +132,11 @@
         .button {
             border: 1px solid var(--card-border);
             border-radius: 12px;
+            min-height: 44px;
             padding: 10px 20px;
             font: 700 0.9rem "DM Sans", sans-serif;
             cursor: pointer;
-            transition: all 0.3s var(--ease-out);
+            transition: border-color 0.2s var(--ease-out), color 0.2s var(--ease-out), filter 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
             display: inline-flex;
             align-items: center;
             justify-content: center;
@@ -183,20 +154,19 @@
         .button-plain:hover {
             border-color: var(--primary);
             color: var(--primary);
-            box-shadow: 0 0 15px var(--primary-glow);
-            transform: translateY(-2px);
+            box-shadow: 0 0 12px rgba(56, 189, 248, 0.2);
         }
 
         .button-accent {
-            background: linear-gradient(135deg, #0284c7 0%, #a855f7 100%);
+            background: linear-gradient(135deg, #0284c7 0%, #6366f1 100%);
             color: #ffffff;
             border: none;
-            box-shadow: 0 4px 20px rgba(168, 85, 247, 0.35);
+            box-shadow: 0 4px 16px rgba(2, 132, 199, 0.28);
         }
 
         .button-accent:hover {
-            transform: translateY(-2px) scale(1.02);
-            box-shadow: 0 8px 30px rgba(168, 85, 247, 0.5);
+            filter: brightness(1.07);
+            box-shadow: 0 6px 22px rgba(56, 189, 248, 0.35);
         }
 
         .account-button {
@@ -325,7 +295,7 @@
             background: rgba(239, 68, 68, 0.35);
         }
 
-        /* HERO SECTION WITH 3D DEPTH */
+        /* HERO SECTION */
         main {
             position: relative;
             z-index: 1;
@@ -334,26 +304,23 @@
 
         .hero {
             width: min(1200px, calc(100% - 40px));
-            min-height: 540px;
+            min-height: 520px;
             margin: 30px auto 0;
-            padding: clamp(36px, 6vw, 70px);
+            padding: clamp(32px, 6vw, 64px);
             display: grid;
             grid-template-columns: 1.1fr 0.9fr;
             gap: 40px;
             align-items: center;
             border-radius: var(--radius-lg);
-            background: linear-gradient(135deg, rgba(30, 41, 59, 0.7) 0%, rgba(15, 23, 42, 0.85) 100%);
+            background: linear-gradient(135deg, rgba(30, 41, 59, 0.72) 0%, rgba(15, 23, 42, 0.88) 100%);
             border: 1px solid var(--card-border);
             backdrop-filter: blur(20px);
             box-shadow: var(--shadow-3d);
-            transform-style: preserve-3d;
-            perspective: 1200px;
             position: relative;
         }
 
         .hero-copy {
             max-width: 610px;
-            transform-style: preserve-3d;
         }
 
         .eyebrow {
@@ -370,17 +337,15 @@
             letter-spacing: 0.08em;
             text-transform: uppercase;
             margin-bottom: 18px;
-            transform: translateZ(20px);
         }
 
         h1 {
             font-family: "Space Grotesk", sans-serif;
-            font-size: clamp(2.5rem, 5.5vw, 4.8rem);
-            line-height: 1.02;
+            font-size: clamp(2.4rem, 5.2vw, 4.5rem);
+            line-height: 1.04;
             letter-spacing: -0.04em;
             margin-bottom: 20px;
             color: var(--text-main);
-            transform: translateZ(35px);
         }
 
         .title-gradient {
@@ -397,14 +362,12 @@
             line-height: 1.6;
             margin-bottom: 30px;
             max-width: 520px;
-            transform: translateZ(25px);
         }
 
         .hero-actions {
             display: flex;
             flex-wrap: wrap;
             gap: 14px;
-            transform: translateZ(30px);
         }
 
         .hero-note {
@@ -414,32 +377,28 @@
             display: flex;
             align-items: center;
             gap: 8px;
-            transform: translateZ(15px);
         }
 
-        /* 3D Interactive Hero Panel & Floating Chips */
+        /* Hero Panel & Static Badges */
         .hero-panel-wrapper {
             position: relative;
-            transform-style: preserve-3d;
-            perspective: 1000px;
         }
 
         .hero-panel {
             padding: 36px;
             border-radius: var(--radius-md);
-            background: rgba(15, 23, 42, 0.85);
+            background: rgba(15, 23, 42, 0.88);
             border: 1px solid var(--card-border);
             backdrop-filter: blur(24px);
-            box-shadow: 0 20px 45px rgba(0, 0, 0, 0.5);
-            transform-style: preserve-3d;
-            transition: transform 0.4s var(--ease-out), box-shadow 0.4s;
+            box-shadow: 0 20px 45px rgba(0, 0, 0, 0.45);
+            transition: border-color 0.2s var(--ease-out), box-shadow 0.2s;
             position: relative;
             z-index: 2;
         }
 
         .hero-panel:hover {
-            transform: translateY(-8px) rotateX(4deg) rotateY(-4deg);
-            box-shadow: 0 30px 60px rgba(56, 189, 248, 0.25);
+            border-color: rgba(56, 189, 248, 0.4);
+            box-shadow: 0 22px 48px rgba(56, 189, 248, 0.16);
         }
 
         .hero-panel h2 {
@@ -447,7 +406,6 @@
             font-size: 1.65rem;
             margin-bottom: 10px;
             color: var(--text-main);
-            transform: translateZ(25px);
         }
 
         .hero-panel p {
@@ -455,46 +413,38 @@
             font-size: 0.95rem;
             line-height: 1.55;
             margin-bottom: 24px;
-            transform: translateZ(15px);
         }
 
-        /* Floating 3D Levitation Badges */
+        /* Static Status Badges */
         .floating-badge {
             position: absolute;
             z-index: 3;
             padding: 8px 16px;
             border-radius: 20px;
-            background: rgba(15, 23, 42, 0.9);
+            background: rgba(15, 23, 42, 0.92);
             border: 1px solid var(--card-border);
-            box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
             font-weight: 700;
             font-size: 0.82rem;
             color: var(--primary);
             backdrop-filter: blur(16px);
-            animation: float3D 4s ease-in-out infinite alternate;
             pointer-events: none;
         }
 
         .badge-1 {
-            top: -20px;
-            right: -15px;
+            top: -16px;
+            right: -10px;
             background: rgba(56, 189, 248, 0.15);
             border-color: rgba(56, 189, 248, 0.4);
             color: var(--primary);
         }
 
         .badge-2 {
-            bottom: -20px;
-            left: -15px;
+            bottom: -16px;
+            left: -10px;
             background: rgba(168, 85, 247, 0.15);
             border-color: rgba(168, 85, 247, 0.4);
             color: var(--accent-purple);
-            animation-delay: -2s;
-        }
-
-        @keyframes float3D {
-            0% { transform: translateY(0px) translateZ(30px) rotate(0deg); }
-            100% { transform: translateY(-12px) translateZ(50px) rotate(3deg); }
         }
 
         /* SECTION & CARDS GRID */
@@ -528,7 +478,6 @@
             display: grid;
             grid-template-columns: repeat(4, 1fr);
             gap: 20px;
-            perspective: 1000px;
         }
 
         .tool {
@@ -538,8 +487,7 @@
             background: var(--card-glass);
             border: 1px solid var(--card-border);
             backdrop-filter: blur(16px);
-            transition: all 0.4s var(--ease-out);
-            transform-style: preserve-3d;
+            transition: border-color 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
             position: relative;
             overflow: hidden;
             display: flex;
@@ -547,24 +495,9 @@
             justify-content: space-between;
         }
 
-        .tool::before {
-            content: "";
-            position: absolute;
-            inset: 0;
-            background: radial-gradient(400px circle at var(--mouse-x, 50%) var(--mouse-y, 50%), rgba(56, 189, 248, 0.15), transparent 40%);
-            opacity: 0;
-            transition: opacity 0.3s;
-            pointer-events: none;
-        }
-
-        .tool:hover::before {
-            opacity: 1;
-        }
-
         .tool:hover {
-            transform: translateY(-8px) scale(1.02);
             border-color: var(--primary);
-            box-shadow: 0 15px 35px rgba(56, 189, 248, 0.2);
+            box-shadow: 0 12px 28px rgba(56, 189, 248, 0.16);
         }
 
         .tool-number {
@@ -589,13 +522,18 @@
         /* SCROLL REVEAL ANIMATIONS */
         .reveal {
             opacity: 0;
-            transform: translateY(30px);
-            transition: opacity 0.8s var(--ease-out), transform 0.8s var(--ease-out);
+            transition: opacity 0.45s var(--ease-out);
         }
 
         .reveal.visible {
             opacity: 1;
-            transform: translateY(0);
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .reveal {
+                opacity: 1;
+                transition: none;
+            }
         }
 
         footer {
@@ -619,8 +557,39 @@
             }
         }
 
+        @media (max-width: 768px) {
+            header {
+                width: calc(100% - 24px);
+                padding: 14px 0;
+                flex-wrap: wrap;
+                gap: 12px;
+            }
+            nav {
+                order: 3;
+                width: 100%;
+                flex-wrap: wrap;
+                gap: 12px 16px;
+                padding-top: 8px;
+                border-top: 1px solid rgba(255, 255, 255, 0.08);
+            }
+            .hero,
+            .section {
+                width: calc(100% - 24px);
+            }
+            .section {
+                padding: 48px 0;
+            }
+        }
+
         @media (max-width: 520px) {
-            nav { display: none; }
+            .hero {
+                margin-top: 18px;
+                padding: 24px 18px;
+                min-height: auto;
+            }
+            .hero-panel {
+                padding: 22px 18px;
+            }
             .tools { grid-template-columns: 1fr; }
             .section-heading { flex-direction: column; align-items: flex-start; }
         }
@@ -733,119 +702,7 @@
 
     <!-- THREE.JS 3D WEBGL ENGINE & AUTH SCRIPT -->
     <script>
-        // 1. Three.js 3D WebGL Rotating Cyber Sphere & Particle System
-        (function initThreeJS() {
-            const canvas = document.getElementById('threejsCanvas');
-            if (!canvas || !window.THREE) return;
-
-            const scene = new THREE.Scene();
-            const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
-            camera.position.z = 24;
-
-            const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
-            renderer.setSize(window.innerWidth, window.innerHeight);
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-
-            // Create 3D Outer Wireframe Torus Knot
-            const geometry = new THREE.TorusKnotGeometry(8, 2.5, 100, 16);
-            const material = new THREE.MeshBasicMaterial({
-                color: 0x38bdf8,
-                wireframe: true,
-                transparent: true,
-                opacity: 0.18
-            });
-            const torusKnot = new THREE.Mesh(geometry, material);
-            scene.add(torusKnot);
-
-            // Create 3D Inner Particle Cloud
-            const particleCount = 200;
-            const particleGeo = new THREE.BufferGeometry();
-            const positions = new Float32Array(particleCount * 3);
-            const colors = new Float32Array(particleCount * 3);
-
-            const colorCyan = new THREE.Color(0x38bdf8);
-            const colorPurple = new THREE.Color(0xa855f7);
-
-            for (let i = 0; i < particleCount; i++) {
-                positions[i * 3] = (Math.random() - 0.5) * 45;
-                positions[i * 3 + 1] = (Math.random() - 0.5) * 45;
-                positions[i * 3 + 2] = (Math.random() - 0.5) * 30;
-
-                const mixedColor = Math.random() > 0.5 ? colorCyan : colorPurple;
-                colors[i * 3] = mixedColor.r;
-                colors[i * 3 + 1] = mixedColor.g;
-                colors[i * 3 + 2] = mixedColor.b;
-            }
-
-            particleGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-            particleGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-
-            const particleMat = new THREE.PointsMaterial({
-                size: 0.35,
-                vertexColors: true,
-                transparent: true,
-                opacity: 0.65
-            });
-
-            const particleSystem = new THREE.Points(particleGeo, particleMat);
-            scene.add(particleSystem);
-
-            // Interactive Mouse Tilt Movement
-            let targetX = 0;
-            let targetY = 0;
-            const windowHalfX = window.innerWidth / 2;
-            const windowHalfY = window.innerHeight / 2;
-
-            window.addEventListener('mousemove', (e) => {
-                targetX = (e.clientX - windowHalfX) * 0.0015;
-                targetY = (e.clientY - windowHalfY) * 0.0015;
-            });
-
-            window.addEventListener('resize', () => {
-                camera.aspect = window.innerWidth / window.innerHeight;
-                camera.updateProjectionMatrix();
-                renderer.setSize(window.innerWidth, window.innerHeight);
-            });
-
-            function animate() {
-                requestAnimationFrame(animate);
-
-                torusKnot.rotation.x += 0.003;
-                torusKnot.rotation.y += 0.005;
-
-                particleSystem.rotation.y -= 0.002;
-
-                camera.position.x += (targetX * 15 - camera.position.x) * 0.05;
-                camera.position.y += (-targetY * 15 - camera.position.y) * 0.05;
-                camera.lookAt(scene.position);
-
-                renderer.render(scene, camera);
-            }
-            animate();
-        })();
-
-        // 2. 3D Card Hover Physics & Mouse Spotlight
-        document.querySelectorAll(".tool, .hero-panel").forEach((card) => {
-            card.addEventListener("mousemove", (e) => {
-                const rect = card.getBoundingClientRect();
-                const x = e.clientX - rect.left;
-                const y = e.clientY - rect.top;
-                const centerX = rect.width / 2;
-                const centerY = rect.height / 2;
-                const rotateX = ((y - centerY) / centerY) * -8;
-                const rotateY = ((x - centerX) / centerX) * 8;
-
-                card.style.setProperty("--mouse-x", `${x}px`);
-                card.style.setProperty("--mouse-y", `${y}px`);
-                card.style.transform = `perspective(1000px) rotateX(${rotateX}deg) rotateY(${rotateY}deg) scale3d(1.02, 1.02, 1.02)`;
-            });
-
-            card.addEventListener("mouseleave", () => {
-                card.style.transform = "perspective(1000px) rotateX(0deg) rotateY(0deg) scale3d(1, 1, 1)";
-            });
-        });
-
-        // 3. Scroll Reveal Observer
+        // Scroll Reveal Observer
         const observer = new IntersectionObserver((entries) => {
             entries.forEach((entry) => {
                 if (entry.isIntersecting) {
