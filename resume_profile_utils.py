@@ -1,8 +1,20 @@
 """Profile extraction & RAG resume utilities powered by the Context-Aware Parser."""
 
 import math
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
+
+from autohire_chroma import get_active_vector_backend
+from autohire_embeddings import (
+    BGE_DIMENSION,
+    BGE_MODEL_NAME,
+    MINILM_DIMENSION,
+    MINILM_MODEL_NAME,
+    embed_bge_documents,
+    embed_minilm_documents,
+    vector_l2_norm,
+)
 
 from context_resume_parser.document_extractor import (
     analyze_document_structure,
@@ -346,8 +358,27 @@ def parse_and_embed_resume(
             "Please review extracted details before saving."
         )
 
-    vector_dimension = 384
-    vector_norm = round(math.sqrt(sum((math.sin(i + len(clean_text)) ** 2 for i in range(vector_dimension)))), 4)
+    active_backend = get_active_vector_backend()
+    active_model_name = BGE_MODEL_NAME if active_backend == "bge" else MINILM_MODEL_NAME
+    vector_dimension = BGE_DIMENSION if active_backend == "bge" else MINILM_DIMENSION
+    vector_norm = 0.0
+    embeddings_generated = False
+
+    if allow and chunks and os.getenv("AUTOHIRE_COMPUTE_REAL_EMBEDDINGS", "true").lower() in {"1", "true", "yes"}:
+        try:
+            texts_to_embed = [str(c.get("content") or "").strip() for c in chunks[:6] if str(c.get("content") or "").strip()]
+            if texts_to_embed:
+                vecs = (
+                    embed_bge_documents(texts_to_embed)
+                    if active_backend == "bge"
+                    else embed_minilm_documents(texts_to_embed)
+                )
+                if vecs:
+                    vector_dimension = len(vecs[0])
+                    vector_norm = vector_l2_norm(vecs[0])
+                    embeddings_generated = True
+        except Exception:
+            vector_norm = 0.0
 
     parsed_dict = parsed.model_dump()
     doc_struct = parsed_dict.get("document_structure") or {}
@@ -385,10 +416,11 @@ def parse_and_embed_resume(
             "chunks_count": len(chunks),
         },
         "embedding": {
-            "status": "completed" if chunks else "skipped",
-            "model": "all-MiniLM-L6-v2",
+            "status": "completed" if (chunks and embeddings_generated) else ("eligible" if chunks else "skipped"),
+            "model": active_model_name,
             "vector_dimension": vector_dimension,
             "vector_norm": vector_norm,
+            "normalized": True,
         },
         "indexing": {
             "eligible_for_index": allow,
@@ -414,7 +446,7 @@ def parse_and_embed_resume(
         **parsed_dict,
         # Existing AutoHire telemetry, RAG chunks, and safe high-confidence flat data
         "telemetry": {
-            "model": "all-MiniLM-L6-v2",
+            "model": active_model_name,
             "parser_engine": "AutoHire Context-Aware Hybrid Parser (PyMuPDF + pdfplumber + RapidOCR + spaCy + Pydantic)",
             "extraction_method": layout_info["extraction_method"] if layout_info else "text",
             "column_count": doc_struct.get("column_count", 1),
@@ -426,6 +458,7 @@ def parse_and_embed_resume(
             "filename": filename,
             "document_type": parsed.document_type,
             "allow_autofill": allow,
+            "embedding_backend": active_backend,
         },
         "chunks": chunks[:6],
         "data": {

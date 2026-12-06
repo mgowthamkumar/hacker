@@ -31,7 +31,7 @@
         analyzerOrigin = `${protocol}//${serverHost}:5503`;
         ragChatOrigin = `${protocol}//${serverHost}:8000`;
     } else {
-        const fallbackOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "https://hacker-drab-mu.vercel.app";
+        const fallbackOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "https://hacker-eofcjpx5n-aihack.vercel.app";
         apiOrigin = fallbackOrigin;
         fastApiOrigin = fallbackOrigin;
         analyzerOrigin = fallbackOrigin;

@@ -1,5 +1,7 @@
-from transformers import model_addition_debugger_context
+from contextlib import asynccontextmanager
+import logging
 import os
+import anyio
 import uvicorn
 from typing import Optional
 from fastapi import FastAPI, Form, File, UploadFile, HTTPException
@@ -9,14 +11,48 @@ import re
 
 from resume_profile_utils import resolve_profile_identity, parse_and_embed_resume
 from context_resume_parser.document_extractor import extract_text_and_tables_from_bytes
+from autohire_chroma import (
+    COLLECTION_RESUMES_BGE,
+    get_active_vector_backend,
+    get_chroma_health,
+    index_resume_chunks_to_chroma,
+    retrieve_rag_context,
+)
+from autohire_embeddings import (
+    BGE_DIMENSION,
+    BGE_MODEL_NAME,
+    MINILM_DIMENSION,
+    MINILM_MODEL_NAME,
+    SharedMiniLMEmbeddings,
+    get_bge_model,
+    get_embedding_readiness,
+    get_minilm_model,
+)
 
-# LangChain & Vector Store Imports
+# LangChain & Vector Store Imports (kept for rollback FAISS compatibility)
 from langchain_core.documents import Document
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-app = FastAPI(title="RAG Candidate Management System")
+logger = logging.getLogger("autohire.app")
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    preload = os.getenv("AUTOHIRE_PRELOAD_MODEL", "false").lower() in {"1", "true", "yes"}
+    if preload:
+        backend = get_active_vector_backend()
+        try:
+            if backend == "bge":
+                await anyio.to_thread.run_sync(get_bge_model)
+            else:
+                await anyio.to_thread.run_sync(get_minilm_model)
+        except Exception as exc:
+            logger.error("App startup model warmup error: %s", exc)
+    yield
+
+
+app = FastAPI(title="RAG Candidate Management System", lifespan=lifespan)
 
 # Enable CORS for frontend interaction
 app.add_middleware(
@@ -39,26 +75,37 @@ async def home():
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy"}
+    backend = get_active_vector_backend()
+    readiness = get_embedding_readiness()
+    chroma = get_chroma_health()
+    return {
+        "status": "healthy",
+        "active_vector_backend": backend,
+        "embedding_model": BGE_MODEL_NAME if backend == "bge" else MINILM_MODEL_NAME,
+        "embedding_dimension": BGE_DIMENSION if backend == "bge" else MINILM_DIMENSION,
+        "readiness": readiness,
+        "chroma": chroma,
+    }
 
 
 # ---------------------------------------------------------
-# STEP 1: Global Storage & Embedding Model Initialization
+# STEP 1: Lazy Rollback FAISS Storage & Shared Chunker
 # ---------------------------------------------------------
-print("Loading HuggingFace Embeddings Model (all-MiniLM-L6-v2)...")
-embedding_model = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-
-# Initial seed data for the RAG Knowledge Base
 initial_profiles = [
     "Candidate System Initialized. System supports profile retrieval for jobs, internships, and hackathons."
 ]
 
 text_splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=30)
-initial_docs = text_splitter.create_documents(initial_profiles)
+_legacy_vector_db: Optional[FAISS] = None
 
-# Initialize FAISS Vector Database
-print("Initializing FAISS Vector Store...")
-vector_db = FAISS.from_documents(initial_docs, embedding_model)
+
+def _get_legacy_faiss() -> FAISS:
+    """Lazy MiniLM FAISS fallback store kept strictly for rollback compatibility."""
+    global _legacy_vector_db
+    if _legacy_vector_db is None:
+        initial_docs = text_splitter.create_documents(initial_profiles)
+        _legacy_vector_db = FAISS.from_documents(initial_docs, SharedMiniLMEmbeddings())
+    return _legacy_vector_db
 
 
 # ---------------------------------------------------------
@@ -67,6 +114,7 @@ vector_db = FAISS.from_documents(initial_docs, embedding_model)
 class RAGQueryRequest(BaseModel):
     query: str
     top_k: Optional[int] = 3
+    min_similarity: Optional[float] = None
 
 
 # ---------------------------------------------------------
@@ -159,9 +207,23 @@ async def submit_registration(
         
         chunks = text_splitter.split_documents([doc])
 
-        # 4. Ingest and Index into FAISS Vector Database (RAG Memory)
-        vector_db.add_documents(chunks)
-        print(f"[RAG INDEXED] Added profile for: {fullName} ({emailAddress})")
+        # 4. Ingest searchable non-secret chunks into persistent ChromaDB (off event loop)
+        chunk_dicts = [
+            {"chunk_id": f"profile_chunk_{idx}", "content": ch.page_content}
+            for idx, ch in enumerate(chunks)
+            if ch.page_content.strip()
+        ]
+        index_stats = await anyio.to_thread.run_sync(
+            lambda: index_resume_chunks_to_chroma(
+                chunk_dicts,
+                candidate_name=resolved_full_name,
+                email=emailAddress,
+                domain=preferredDomain,
+                skills=[s.strip() for s in (skills or "").split(",") if s.strip()],
+                filename="registration_profile",
+            )
+        )
+        print(f"[RAG INDEXED] Added profile to {index_stats.get('collection')} for: {fullName} ({emailAddress})")
 
         # 5. Persist to users.json with permanent password
         try:
@@ -236,33 +298,61 @@ async def submit_registration(
 @app.post("/api/rag/query")
 async def query_rag_system(request: RAGQueryRequest):
     """
-    Retrieves matching registered candidate profiles from FAISS based on semantic query.
+    Retrieves matching registered candidate profiles and RAG knowledge from persistent ChromaDB.
     """
     try:
-        # Search vector DB for top-k similar matches
-        search_results = vector_db.similarity_search(request.query, k=request.top_k)
-        
-        retrieved_contexts = [doc.page_content for doc in search_results]
+        query = (request.query or "").strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+        top_k = max(1, min(20, int(request.top_k or 3)))
+        resume_res = await anyio.to_thread.run_sync(
+            lambda: retrieve_rag_context(
+                query=query,
+                collection_key="resumes",
+                top_k=top_k,
+                min_similarity=request.min_similarity,
+            )
+        )
+        rag_res = await anyio.to_thread.run_sync(
+            lambda: retrieve_rag_context(
+                query=query,
+                collection_key="rag",
+                top_k=top_k,
+                min_similarity=request.min_similarity,
+            )
+        )
+        combined = sorted(
+            resume_res["matches"] + rag_res["matches"],
+            key=lambda m: m["similarity"],
+            reverse=True,
+        )[:top_k]
+
+        retrieved_contexts = [m["text"] for m in combined]
         context_block = "\n---\n".join(retrieved_contexts)
 
-        # Build augmented prompt (Ready to send to LLM such as OpenAI / HuggingFace / Llama)
         augmented_prompt = (
             f"System Prompt: You are an AI Career Assistant. Use the following candidate database "
             f"context to answer the user request accurately.\n\n"
             f"--- RETRIEVED CANDIDATE CONTEXT ---\n"
             f"{context_block}\n\n"
             f"--- USER QUESTION ---\n"
-            f"{request.query}\n\n"
+            f"{query}\n\n"
             f"--- RESPONSE ---"
         )
 
         return {
-            "query": request.query,
+            "query": query,
             "match_count": len(retrieved_contexts),
             "retrieved_context": retrieved_contexts,
-            "augmented_prompt": augmented_prompt
+            "augmented_prompt": augmented_prompt,
+            "backend": resume_res["backend"],
+            "embedding_model": resume_res["embedding_model"],
+            "embedding_dimension": resume_res["embedding_dimension"],
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"RAG query failed: {str(e)}")
 

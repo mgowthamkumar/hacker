@@ -1,13 +1,95 @@
-from fastapi import FastAPI, Request, HTTPException
+from contextlib import asynccontextmanager
+import logging
+import shutil
+from fastapi import FastAPI, Request, HTTPException, Form, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pathlib import Path
+import anyio
 import os
 import requests
 import re
 
-app = FastAPI()
+from autohire_chroma import (
+    _resolve_dir,
+    get_active_vector_backend,
+    get_chroma_health,
+    index_resume_chunks_to_chroma,
+    recommend_jobs_hybrid,
+    retrieve_rag_context,
+    write_json_atomic,
+)
+from autohire_embeddings import (
+    BGE_DIMENSION,
+    BGE_MODEL_NAME,
+    MINILM_DIMENSION,
+    MINILM_MODEL_NAME,
+    get_bge_model,
+    get_embedding_readiness,
+    get_minilm_model,
+)
+from context_resume_parser.parser import parse_resume_context_aware
+from course_curriculum_engine import curriculum_engine
+
+logger = logging.getLogger("autohire.backendreal")
 BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("AUTOHIRE_DATA_DIR") or str(BASE_DIR)).resolve()
+USERS_JSON_PATH = Path(os.getenv("AUTOHIRE_USERS_FILE") or str(DATA_DIR / "users.json")).resolve()
+APPLICATIONS_JSON_PATH = Path(os.getenv("AUTOHIRE_APPLICATIONS_FILE") or str(DATA_DIR / "applications.json")).resolve()
+
+
+def _bootstrap_persistent_storage() -> None:
+    """Seed empty persistent Railway volume (/app/data) once without overwriting existing data."""
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+        bundled_users = (BASE_DIR / "users.json").resolve()
+        if USERS_JSON_PATH != bundled_users and not USERS_JSON_PATH.exists():
+            USERS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+            if bundled_users.exists():
+                shutil.copy2(bundled_users, USERS_JSON_PATH)
+                logger.info("Seeded persistent users store at %s", USERS_JSON_PATH)
+            else:
+                write_json_atomic(USERS_JSON_PATH, [])
+
+        bundled_apps = (BASE_DIR / "applications.json").resolve()
+        if APPLICATIONS_JSON_PATH != bundled_apps and not APPLICATIONS_JSON_PATH.exists() and bundled_apps.exists():
+            APPLICATIONS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bundled_apps, APPLICATIONS_JSON_PATH)
+
+        target_chroma = _resolve_dir()
+        if not (target_chroma / "migration_state.json").exists():
+            seed_chroma = (BASE_DIR / "chroma_db").resolve()
+            if seed_chroma != target_chroma and (seed_chroma / "migration_state.json").exists():
+                shutil.copytree(seed_chroma, target_chroma, dirs_exist_ok=True)
+                logger.info("Seeded persistent ChromaDB volume from %s to %s", seed_chroma, target_chroma)
+            else:
+                from migrate_chroma_bge import run_migration
+
+                run_migration(persist_dir=target_chroma, switch_to_bge=True)
+                logger.info("Bootstrapped persistent ChromaDB via migration at %s", target_chroma)
+    except Exception as exc:
+        logger.warning("Persistent storage bootstrap warning: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize persistent storage once and load single shared embedding model per process."""
+    await anyio.to_thread.run_sync(_bootstrap_persistent_storage)
+    preload = os.getenv("AUTOHIRE_PRELOAD_MODEL", "true").lower() in {"1", "true", "yes"}
+    if preload:
+        backend = get_active_vector_backend()
+        try:
+            if backend == "bge":
+                await anyio.to_thread.run_sync(get_bge_model)
+            else:
+                await anyio.to_thread.run_sync(get_minilm_model)
+        except Exception as exc:
+            logger.error("Startup embedding warmup failed (continuing lazy): %s", exc)
+    yield
+
+
+app = FastAPI(title="AutoHire AI Unified Production Backend", lifespan=lifespan)
 
 # Allow your HTML file to communicate with this Python server
 app.add_middleware(
@@ -129,14 +211,14 @@ async def track_apply(request: Request):
     except Exception:
         return {"status": "error", "message": "invalid json"}
 
-    out_file = BASE_DIR / "applications.json"
+    out_file = APPLICATIONS_JSON_PATH
     try:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
         existing = []
         if out_file.exists():
             import json
             existing = json.loads(out_file.read_text(encoding="utf-8") or "[]")
 
-        import json
         entry = {
             "company": payload.get("company"),
             "title": payload.get("title"),
@@ -144,7 +226,7 @@ async def track_apply(request: Request):
             "timestamp": __import__("time").time(),
         }
         existing.append(entry)
-        out_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        write_json_atomic(out_file, existing)
         return {"status": "ok", "entry": entry}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -180,6 +262,24 @@ def resolve_signin_link(company_name: str, redirect_url: str = "") -> str:
     if redirect_url and redirect_url != "#":
         return redirect_url
     return f"https://www.google.com/search?q={requests.utils.quote(company_name + ' career sign in portal')}"
+
+
+@app.get("/health")
+async def backendreal_health():
+    backend = get_active_vector_backend()
+    readiness = get_embedding_readiness()
+    model_ready = readiness["primary_loaded"] if backend == "bge" else readiness["legacy_loaded"]
+    return {
+        "status": "healthy",
+        "active_vector_backend": backend,
+        "embedding_model": BGE_MODEL_NAME if backend == "bge" else MINILM_MODEL_NAME,
+        "embedding_dimension": BGE_DIMENSION if backend == "bge" else MINILM_DIMENSION,
+        "model_ready": model_ready,
+        "data_dir": str(DATA_DIR),
+        "users_count": len(_load_persisted_users()),
+        "readiness": readiness,
+        "chroma": get_chroma_health(),
+    }
 
 
 @app.get("/")
@@ -357,9 +457,46 @@ def get_backendreal_study_pack_pdf(topic: str = "Data Structures & Algorithms Ma
 
 
 @app.api_route("/api/rag/query", methods=["GET", "POST"])
-def backendreal_rag_query(q: str = "", prompt: str = "", category: str = "all"):
-    import re
+async def backendreal_rag_query(q: str = "", prompt: str = "", category: str = "all", top_k: int = 5):
     query = (prompt or q or "Which jobs match my skills?").strip()
+    effective_k = max(1, min(15, int(top_k or 5)))
+
+    try:
+        rag_res = await anyio.to_thread.run_sync(
+            lambda: retrieve_rag_context(
+                query=query,
+                collection_key="rag",
+                top_k=effective_k,
+                category=category,
+            )
+        )
+        matches = rag_res["matches"]
+        if matches:
+            top_matches = [
+                {
+                    "id": m["id"],
+                    "category": (m["metadata"] or {}).get("category", "General"),
+                    "topic": (m["metadata"] or {}).get("title") or m["id"],
+                    "content": m["text"],
+                    "similarity": m["similarity"],
+                }
+                for m in matches
+            ]
+            context_str = "\n".join([f"- {m['topic']}: {m['content']}" for m in top_matches])
+            return {
+                "success": True,
+                "query": query,
+                "category": category,
+                "grounded_context": context_str,
+                "answer": f"🤖 AutoHire RAG Assistant Answer:\nBased on our grounded vector knowledge base:\n{context_str}\n\nRecommended Action: Apply these guidelines directly to your candidate profile to boost interview odds!",
+                "matches": top_matches,
+                "backend": rag_res["backend"],
+                "collection": rag_res["collection"],
+                "embedding_model": rag_res["embedding_model"],
+                "embedding_dimension": rag_res["embedding_dimension"],
+            }
+    except Exception as exc:
+        print("[BACKENDREAL RAG CHROMA FALLBACK]:", exc)
 
     knowledge_base = [
         {"id": "dsa-guide", "category": "Engineering", "topic": "DSA & Algorithms", "content": "Master HashMaps, Trees, Graphs, and Dynamic Programming. Practice 50+ LeetCode problems for technical interview readiness."},
@@ -382,6 +519,7 @@ def backendreal_rag_query(q: str = "", prompt: str = "", category: str = "all"):
     top_matches = [m[1] for m in matches[:3]]
 
     context_str = "\n".join([f"- {m['topic']}: {m['content']}" for m in top_matches])
+    backend = get_active_vector_backend()
 
     return {
         "success": True,
@@ -389,7 +527,10 @@ def backendreal_rag_query(q: str = "", prompt: str = "", category: str = "all"):
         "category": category,
         "grounded_context": context_str,
         "answer": f"🤖 AutoHire RAG Assistant Answer:\nBased on our grounded vector knowledge base:\n{context_str}\n\nRecommended Action: Apply these guidelines directly to your candidate profile to boost interview odds!",
-        "matches": top_matches
+        "matches": top_matches,
+        "backend": backend,
+        "embedding_model": BGE_MODEL_NAME if backend == "bge" else MINILM_MODEL_NAME,
+        "embedding_dimension": BGE_DIMENSION if backend == "bge" else MINILM_DIMENSION,
     }
 
 
@@ -419,52 +560,60 @@ class RealCoverLetterRequest(BaseModel):
 real_in_memory_applications = []
 
 @app.api_route("/api/opportunities/search", methods=["GET", "POST"])
-def real_search_opportunities(q: str = "", prompt: str = "", category: str = "all", page: int = 1, limit: int = 20):
-    user_query = (prompt or q or "").lower().strip()
+async def real_search_opportunities(q: str = "", prompt: str = "", category: str = "all", page: int = 1, limit: int = 20):
+    user_query = (prompt or q or "").strip()
     cat_query = (category or "all").lower().strip()
 
-    all_jobs = [
-        { "id": "job-1", "company": "GOOGLE", "title": "Software Engineer", "type": "Job", "category": "Engineering", "location": "Bangalore / Remote", "salary": "₹18,00,000 - ₹30,00,000 / yr", "description": "Develop scalable web services and cloud algorithms.", "ribbonText": "Featured", "ribbonClass": "", "apply_link": "https://careers.google.com/", "signin_link": "https://careers.google.com/" },
-        { "id": "job-2", "company": "MICROSOFT", "title": "Fullstack Developer Intern", "type": "Internship", "category": "Engineering", "location": "Hyderabad, India", "salary": "₹16,00,000 / yr", "description": "Architect web microservices and React interfaces.", "ribbonText": "Internship", "ribbonClass": "intern", "apply_link": "https://careers.microsoft.com/", "signin_link": "https://careers.microsoft.com/" },
-        { "id": "job-3", "company": "MAJOR LEAGUE HACKING", "title": "Global Tech Hackathon 2026", "type": "Hackathon", "category": "Hackathons", "location": "Online / Worldwide", "salary": "Prizes worth $25,000", "description": "Build innovative web & AI applications with developers worldwide.", "ribbonText": "Live Hackathon", "ribbonClass": "hackathon", "apply_link": "https://mlh.io", "signin_link": "https://mlh.io" },
-        { "id": "job-4", "company": "DEVPOST", "title": "AI & Cloud Innovation Challenge", "type": "Hackathon", "category": "Hackathons", "location": "Remote", "salary": "$50,000 Prize Pool", "description": "Develop cutting-edge machine learning models.", "ribbonText": "$50k Prize Pool", "ribbonClass": "hackathon", "apply_link": "https://devpost.com", "signin_link": "https://devpost.com" }
-    ]
+    if user_query:
+        try:
+            sem = await anyio.to_thread.run_sync(
+                lambda: retrieve_rag_context(
+                    query=user_query,
+                    collection_key="jobs",
+                    top_k=max(limit, 20),
+                    category=category,
+                )
+            )
+            matches = sem.get("matches") or []
+            if matches:
+                semantic_jobs = []
+                for m in matches:
+                    meta = m.get("metadata") or {}
+                    semantic_jobs.append({
+                        "id": meta.get("source_id") or m["id"],
+                        "company": meta.get("company") or "Employer",
+                        "organization": meta.get("company") or "Employer",
+                        "title": meta.get("title") or "Opportunity",
+                        "type": meta.get("type") or "job",
+                        "category": meta.get("category") or "Engineering",
+                        "location": meta.get("location") or "Remote",
+                        "salary": "Competitive Compensation",
+                        "description": m["text"],
+                        "skills_required": [s.strip() for s in str(meta.get("skills_csv") or "").split(",") if s.strip()],
+                        "apply_link": meta.get("apply_url") or "",
+                        "apply_url": meta.get("apply_url") or "",
+                        "similarity": m["similarity"],
+                    })
+                total = len(semantic_jobs)
+                total_pages = max(1, (total + limit - 1) // limit)
+                start_idx = (page - 1) * limit
+                paginated = semantic_jobs[start_idx:start_idx + limit]
+                return {
+                    "success": True,
+                    "total": total,
+                    "page": page,
+                    "limit": limit,
+                    "totalPages": total_pages,
+                    "jobs": paginated,
+                    "items": paginated,
+                    "backend": sem["backend"],
+                    "embedding_model": sem["embedding_model"],
+                    "embedding_dimension": sem["embedding_dimension"],
+                }
+        except Exception as exc:
+            print("[OPPORTUNITY SEMANTIC FALLBACK]:", exc)
 
-    filtered = []
-    for job in all_jobs:
-        job_cat = job["category"].lower()
-        job_type = job["type"].lower()
-        cat_match = (cat_query == "all") or (cat_query == job_cat) or (cat_query in ["internships", "internship"] and job_type == "internship") or (cat_query in ["hackathons", "hackathon"] and job_type == "hackathon")
-        query_match = not user_query or (user_query in job["title"].lower() or user_query in job["company"].lower())
-        if cat_match and query_match:
-            filtered.append(job)
-
-    categories_count = {
-        "All": len(all_jobs),
-        "Engineering": 42,
-        "Teaching": 15,
-        "Arts": 12,
-        "Medical": 10,
-        "Hackathons": 28,
-        "Internships": 35
-    }
-
-    total = len(filtered)
-    total_pages = max(1, (total + limit - 1) // limit)
-    start_idx = (page - 1) * limit
-    paginated = filtered[start_idx:start_idx + limit]
-
-    return {
-        "success": True,
-        "total": total,
-        "page": page,
-        "limit": limit,
-        "totalPages": total_pages,
-        "categories": categories_count,
-        "counts": categories_count,
-        "jobs": paginated,
-        "items": paginated
-    }
+    return get_all_opportunities_response(prompt=user_query, q=user_query, category=cat_query, page=page, limit=limit)
 
 @app.post("/api/applications/apply")
 def real_apply_opportunity(payload: RealApplicationRequest):
@@ -522,7 +671,6 @@ from resume_profile_utils import parse_and_embed_resume, resolve_profile_identit
 # In-memory Vector Database Store for RAG Document Embeddings
 RESUME_VECTOR_STORE: List[Dict[str, Any]] = []
 
-USERS_JSON_PATH = BASE_DIR / "users.json"
 
 def _load_persisted_users() -> List[Dict[str, Any]]:
     if not USERS_JSON_PATH.exists():
@@ -537,8 +685,7 @@ def _load_persisted_users() -> List[Dict[str, Any]]:
 
 def _save_persisted_users(users: List[Dict[str, Any]]) -> bool:
     try:
-        with open(USERS_JSON_PATH, "w", encoding="utf-8") as f:
-            json.dump(users, f, indent=2)
+        write_json_atomic(USERS_JSON_PATH, users)
         return True
     except Exception as e:
         print("[USERS SAVE ERROR]:", e)
@@ -602,7 +749,8 @@ async def backendreal_parse_autofill_resume(
 
     result = parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
 
-    # Ingest chunks into server vector store only for valid resume/CV documents
+    # Ingest chunks into server vector store & persistent ChromaDB only for valid resume/CV documents
+    dim = (result.get("telemetry") or {}).get("vector_dimension") or (BGE_DIMENSION if get_active_vector_backend() == "bge" else MINILM_DIMENSION)
     if result.get("allow_autofill") and result.get("chunks"):
         for chunk in result["chunks"]:
             RESUME_VECTOR_STORE.append({
@@ -611,8 +759,21 @@ async def backendreal_parse_autofill_resume(
                 "filename": filename,
                 "candidate": result.get("data", {}).get("fullName") or "Candidate",
                 "email": result.get("data", {}).get("emailAddress", ""),
-                "dimension": 384
+                "dimension": dim
             })
+        try:
+            await anyio.to_thread.run_sync(
+                lambda: index_resume_chunks_to_chroma(
+                    result["chunks"],
+                    candidate_name=result.get("data", {}).get("fullName") or "Candidate",
+                    email=result.get("data", {}).get("emailAddress", ""),
+                    domain=result.get("data", {}).get("preferredDomain", ""),
+                    skills=[s.get("name", "") for s in (result.get("skills") or []) if s.get("name")],
+                    filename=filename,
+                )
+            )
+        except Exception as idx_err:
+            print("[CHROMA RESUME INDEX WARNING]:", idx_err)
 
     return result
 
@@ -762,6 +923,32 @@ async def register_candidate_profile(request: Request):
         users.insert(0, user_obj)
 
     _save_persisted_users(users)
+
+    # Index non-secret searchable summary chunks into persistent ChromaDB without modifying users.json
+    try:
+        profile_summary = ". ".join(
+            p for p in [
+                f"Candidate: {profile_obj['fullName']}",
+                f"Role Type: {profile_obj['userType']}",
+                f"Preferred Domain: {profile_obj['preferredDomain']}",
+                f"Experience Level: {profile_obj['experienceLevel']}",
+                f"Location: {profile_obj['location']}" if profile_obj.get("location") else "",
+                f"Skills: {profile_obj['skills']}" if profile_obj.get("skills") else "",
+                f"Certifications: {profile_obj['certificationDetails']}" if profile_obj.get("certificationDetails") else "",
+            ] if p
+        )
+        await anyio.to_thread.run_sync(
+            lambda: index_resume_chunks_to_chroma(
+                [{"chunk_id": "profile_summary", "content": profile_summary}],
+                candidate_name=profile_obj["fullName"],
+                email=email,
+                domain=profile_obj["preferredDomain"],
+                skills=[s.strip() for s in str(profile_obj.get("skills") or "").split(",") if s.strip()],
+                filename="profile_registration",
+            )
+        )
+    except Exception as idx_err:
+        print("[CHROMA PROFILE INDEX WARNING]:", idx_err)
 
     return {
         "success": True,
@@ -968,6 +1155,42 @@ async def backendreal_analyze_resume(
         {"title": f"Junior {discipline} Specialist", "match_score": min(96, total_score + 5), "reason": f"Matches detected candidate profile in {discipline}.", "matched_skills": ["Core Fundamentals", "Problem Solving"], "missing_skills": ["Advanced Architecture"]},
         {"title": f"Associate {discipline} Intern", "match_score": min(92, total_score + 2), "reason": "Aligns with candidate's educational background.", "matched_skills": ["Technical Writing", "Analysis"], "missing_skills": ["Cloud Infrastructure"]}
     ]
+    detected_skills: List[str] = []
+    curriculum_alignment: Dict[str, Any] = {}
+    parsed_ctx = None
+    if is_valid_resume:
+        try:
+            parsed_ctx = parse_resume_context_aware(text)
+            detected_skills = sorted({sk.name.lower() for sk in parsed_ctx.skills if getattr(sk, "name", "")})
+            curriculum_alignment = await anyio.to_thread.run_sync(
+                lambda: curriculum_engine.match_resume_to_curriculum(text, detected_skills)
+            )
+            matched_course = curriculum_alignment.get("matched_course") or {}
+            if matched_course.get("category"):
+                discipline_hint = matched_course.get("category")
+        except Exception as curr_err:
+            logger.warning("Curriculum/skill enrichment warning: %s", curr_err)
+
+    if is_valid_resume:
+        try:
+            detected_tokens = [s.strip() for s in re.split(r"[,;\n]+", company_skills or target_skills or "") if s.strip()]
+            combined_skills = list(dict.fromkeys([*detected_skills, *detected_tokens])) or [discipline]
+            hybrid = await anyio.to_thread.run_sync(
+                lambda: recommend_jobs_hybrid(
+                    raw_text=text,
+                    domain_name=domain_name,
+                    detected_skills=combined_skills,
+                    company_skills=detected_tokens,
+                    education=getattr(parsed_ctx, "education", None),
+                    projects=getattr(parsed_ctx, "projects", None),
+                    experience=getattr(parsed_ctx, "experience", None),
+                    top_k=4,
+                )
+            )
+            if hybrid.get("matches"):
+                suggested_jobs = hybrid["matches"]
+        except Exception as rec_err:
+            print("[HYBRID JOB MATCH WARNING]:", rec_err)
 
     feedback = []
     if not is_valid_resume:
@@ -1008,12 +1231,166 @@ async def backendreal_analyze_resume(
         "ats_score": ats_score,
         "metrics": {"action_verbs": action_score, "metrics_presence": metrics_score, "structure": structure_score, "length_balance": length_score, "ats_match": ats_score},
         "feedback": feedback,
+        "detected_skills": detected_skills,
+        "curriculum_alignment": curriculum_alignment or None,
         "study_roadmap": roadmap,
         "roadmap": roadmap,
         "knowledge_sources": knowledge_sources,
         "suggested_jobs": suggested_jobs,
         "job_matches": suggested_jobs,
         "precision_study_manual": f"# {domain_name} Precision Manual\n\n- Candidate Field: {discipline}\n- ATS Readiness: {ats_score}/100\n- Primary Goal: Master core theoretical background and practical implementation in {discipline}."
+    }
+
+
+class UnifiedChatRequest(BaseModel):
+    query: str
+    user_email: Optional[str] = "guest@autohire.ai"
+    top_k: Optional[int] = 3
+    min_similarity: Optional[float] = None
+    category: Optional[str] = None
+
+
+@app.post("/api/chat")
+async def unified_rag_chat(request: UnifiedChatRequest):
+    query = (request.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    top_k = max(1, min(20, int(request.top_k or 3)))
+    rag_result = await anyio.to_thread.run_sync(
+        lambda: retrieve_rag_context(
+            query=query,
+            collection_key="rag",
+            top_k=top_k,
+            min_similarity=request.min_similarity,
+            category=request.category,
+        )
+    )
+    retrieved_chunks = rag_result.get("retrieved_context") or []
+    if not retrieved_chunks:
+        return {
+            "user": request.user_email,
+            "query": query,
+            "retrieved_context": [],
+            "answer": "No closely matching knowledge base passages met the relevance threshold for this query.",
+            "backend": rag_result["backend"],
+            "collection": rag_result["collection"],
+            "embedding_model": rag_result["embedding_model"],
+            "embedding_dimension": rag_result["embedding_dimension"],
+            "similarity_scores": [],
+        }
+
+    return {
+        "user": request.user_email,
+        "query": query,
+        "retrieved_context": retrieved_chunks,
+        "answer": "Based on knowledge base:\n" + "\n".join(retrieved_chunks),
+        "backend": rag_result["backend"],
+        "collection": rag_result["collection"],
+        "embedding_model": rag_result["embedding_model"],
+        "embedding_dimension": rag_result["embedding_dimension"],
+        "similarity_scores": [m["similarity"] for m in rag_result["matches"]],
+    }
+
+
+@app.get("/api/rag/search")
+async def unified_rag_search(q: str = "", prompt: str = "", k: int = 5, category: str = "all"):
+    query = (prompt or q or "").strip()
+    effective_k = max(1, min(20, int(k or 5)))
+    if not query:
+        return {"success": True, "query": "", "count": 0, "results": []}
+
+    rag_res = await anyio.to_thread.run_sync(
+        lambda: retrieve_rag_context(
+            query=query,
+            collection_key="rag",
+            top_k=effective_k,
+            category=category,
+        )
+    )
+    results = [
+        {
+            "id": m["id"],
+            "title": (m["metadata"] or {}).get("title") or m["id"],
+            "category": (m["metadata"] or {}).get("category", "General"),
+            "similarityScore": f"{round(m['similarity'] * 100)}%",
+            "similarity": m["similarity"],
+        }
+        for m in rag_res["matches"]
+    ]
+    return {
+        "success": True,
+        "query": query,
+        "count": len(results),
+        "results": results,
+        "backend": rag_res["backend"],
+        "embedding_model": rag_res["embedding_model"],
+        "embedding_dimension": rag_res["embedding_dimension"],
+    }
+
+
+@app.get("/api/courses")
+async def unified_list_courses(query: str = "", level: Optional[str] = None, category: Optional[str] = None):
+    return {
+        "total_courses": len(curriculum_engine.courses),
+        "categories": curriculum_engine.categories,
+        "levels": curriculum_engine.levels,
+        "courses": curriculum_engine.search_courses(query=query, level=level, category=category),
+    }
+
+
+@app.get("/api/courses/{course_name}/subjects")
+async def unified_course_subjects(course_name: str):
+    details = curriculum_engine.get_course_details(course_name)
+    if not details:
+        raise HTTPException(status_code=404, detail=f"Course '{course_name}' not found in syllabus database")
+    return details
+
+
+@app.post("/api/courses/audit-custom")
+async def unified_audit_custom_course(
+    target_course: str = Form(...),
+    resume_text: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+):
+    from context_resume_parser.document_extractor import extract_document_with_layout
+
+    raw_text = (resume_text or "").strip()
+    if file:
+        try:
+            contents = await file.read()
+            layout_info = extract_document_with_layout(contents, filename=file.filename or "resume.pdf")
+            extracted = (layout_info or {}).get("text") or ""
+            if extracted:
+                raw_text = (extracted + "\n" + raw_text).strip()
+        except Exception:
+            pass
+
+    details = curriculum_engine.get_course_details(target_course)
+    if not details:
+        raise HTTPException(status_code=404, detail=f"Course '{target_course}' not found")
+
+    detected_skills = (
+        sorted({sk.name.lower() for sk in parse_resume_context_aware(raw_text).skills if getattr(sk, "name", "")})
+        if raw_text
+        else []
+    )
+    audit = curriculum_engine.audit_course_subjects(details, raw_text, detected_skills)
+    pathway = curriculum_engine.get_higher_education_pathway(details)
+
+    return {
+        "course_name": details["course_name"],
+        "course_level": details["course_level"],
+        "category": details["category"],
+        "curriculum_score": audit["curriculum_coverage_score"],
+        "mastered_count": len(audit["mastered_subjects"]),
+        "partial_count": len(audit["partial_subjects"]),
+        "gap_count": len(audit["gap_subjects"]),
+        "mastered_subjects": audit["mastered_subjects"],
+        "partial_subjects": audit["partial_subjects"],
+        "gap_subjects": audit["gap_subjects"],
+        "all_evaluations": audit["all_evaluations"],
+        "higher_education_pathway": pathway,
     }
 
 

@@ -5,7 +5,8 @@ import tempfile
 import time
 import random
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, List, Optional
+import anyio
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -13,8 +14,35 @@ from fastapi.responses import FileResponse, HTMLResponse
 from context_resume_parser.document_extractor import analyze_document_structure, extract_text_and_tables_from_bytes
 from context_resume_parser.parser import parse_resume_context_aware
 from resume_profile_utils import parse_and_embed_resume
+from autohire_chroma import (
+    get_active_vector_backend,
+    get_chroma_health,
+    index_resume_chunks_to_chroma,
+    recommend_jobs_hybrid,
+    retrieve_rag_context,
+)
+from autohire_embeddings import (
+    BGE_DIMENSION,
+    BGE_MODEL_NAME,
+    MINILM_DIMENSION,
+    MINILM_MODEL_NAME,
+    get_embedding_readiness,
+)
 
 app = FastAPI(title="AutoHire RAG AI Resume Analyzer API")
+
+
+@app.get("/health")
+async def app1_health():
+    backend = get_active_vector_backend()
+    return {
+        "status": "healthy",
+        "active_vector_backend": backend,
+        "embedding_model": BGE_MODEL_NAME if backend == "bge" else MINILM_MODEL_NAME,
+        "embedding_dimension": BGE_DIMENSION if backend == "bge" else MINILM_DIMENSION,
+        "readiness": get_embedding_readiness(),
+        "chroma": get_chroma_health(),
+    }
 
 @app.get("/")
 async def home():
@@ -1251,11 +1279,18 @@ def parse_company_skills(company_skills: str) -> List[str]:
             skills.append(canonicalize_skill(item))
     return sorted(dict.fromkeys(skills))
 
-def build_job_recommendations(raw_text: str, domain_name: str, company_skills: str = "") -> List[JobSuggestion]:
+def build_job_recommendations(
+    raw_text: str,
+    domain_name: str,
+    company_skills: str = "",
+    education: Optional[List[Any]] = None,
+    projects: Optional[List[Any]] = None,
+    experience: Optional[List[Any]] = None,
+) -> List[JobSuggestion]:
     resume_skills = set(extract_resume_skills(raw_text))
     company_skill_set = set(parse_company_skills(company_skills))
 
-    suggestions = []
+    suggestions_by_title: dict[str, JobSuggestion] = {}
     for job in JOB_CATALOG:
         is_same_domain = (job["domain"] == domain_name)
         job_skill_set = set(job["skills"])
@@ -1266,22 +1301,56 @@ def build_job_recommendations(raw_text: str, domain_name: str, company_skills: s
         overlap_ratio = len(matched_skills) / max(1, len(job_skill_set))
         company_boost = min(20, len(company_matched) * 10)
         domain_boost = 35 if is_same_domain else 0
-        
+
         score = min(100, int(round(overlap_ratio * 45 + domain_boost + company_boost)))
 
         if is_same_domain or score >= 45:
-            suggestions.append(
-                JobSuggestion(
-                    title=job["title"],
-                    match_score=score,
-                    matched_skills=matched_skills,
-                    missing_skills=missing_skills[:3],
-                    reason=job["reason"],
-                )
+            suggestions_by_title[job["title"].lower()] = JobSuggestion(
+                title=job["title"],
+                match_score=score,
+                matched_skills=matched_skills,
+                missing_skills=missing_skills[:3],
+                reason=job["reason"],
             )
 
+    # Augment structured catalog scoring with BGE/Chroma semantic + profile job retrieval
+    try:
+        hybrid = recommend_jobs_hybrid(
+            raw_text=raw_text,
+            domain_name=domain_name,
+            detected_skills=sorted(resume_skills),
+            company_skills=sorted(company_skill_set),
+            education=education,
+            projects=projects,
+            experience=experience,
+            top_k=6,
+        )
+        for hm in hybrid.get("matches") or []:
+            key = hm["title"].lower()
+            if key in suggestions_by_title:
+                existing = suggestions_by_title[key]
+                blended = min(100, int(round((existing.match_score * 0.55) + (hm["match_score"] * 0.45))))
+                suggestions_by_title[key] = JobSuggestion(
+                    title=existing.title,
+                    match_score=max(existing.match_score, blended),
+                    matched_skills=sorted(set(existing.matched_skills) | set(hm.get("matched_skills") or [])),
+                    missing_skills=(existing.missing_skills or hm.get("missing_skills") or [])[:3],
+                    reason=f"{existing.reason} ({hm['reason']})",
+                )
+            else:
+                suggestions_by_title[key] = JobSuggestion(
+                    title=hm["title"],
+                    match_score=int(hm["match_score"]),
+                    matched_skills=list(hm.get("matched_skills") or []),
+                    missing_skills=list(hm.get("missing_skills") or [])[:3],
+                    reason=hm["reason"],
+                )
+    except Exception:
+        pass
+
+    suggestions = list(suggestions_by_title.values())
     suggestions.sort(key=lambda item: (-item.match_score, item.title))
-    return suggestions[:4]
+    return suggestions[:5]
 
 
 def calculate_probabilities_and_roadmap(raw_text: str, detected_skills: List[str], domain_name: str, total_score: float, action_score: float, metrics_score: float, structure_score: float, is_valid_resume: bool):
@@ -1582,8 +1651,17 @@ async def analyze_resume(
 
     grade = "A" if total_score >= 85 else ("B" if total_score >= 75 else ("C" if total_score >= 60 else "D"))
 
-    # 4. Job Suggestions tailored to Domain
-    suggested_jobs = build_job_recommendations(raw_text, domain_name, company_skills)
+    # 4. Job Suggestions tailored to Domain + Structured Profile + Semantic BGE similarity
+    suggested_jobs = await anyio.to_thread.run_sync(
+        lambda: build_job_recommendations(
+            raw_text,
+            domain_name,
+            company_skills,
+            education=context_parsed_payload.get("education"),
+            projects=context_parsed_payload.get("projects"),
+            experience=context_parsed_payload.get("experience"),
+        )
+    )
 
     # 5. Probabilities & Domain-Specific Roadmap
     hack_prob, int_prob, hack_status, int_status, roadmap, skill_gaps = calculate_probabilities_and_roadmap(
@@ -1673,7 +1751,22 @@ async def app1_parse_autofill_resume(
     if target:
         filename = target.filename or "resume.pdf"
         content_bytes = await target.read()
-    return parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    parsed_res = parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    if parsed_res.get("allow_autofill") and parsed_res.get("chunks"):
+        try:
+            await anyio.to_thread.run_sync(
+                lambda: index_resume_chunks_to_chroma(
+                    parsed_res["chunks"],
+                    candidate_name=(parsed_res.get("data") or {}).get("fullName") or "Candidate",
+                    email=(parsed_res.get("data") or {}).get("emailAddress", ""),
+                    domain=(parsed_res.get("data") or {}).get("preferredDomain", ""),
+                    skills=[s.get("name", "") for s in (parsed_res.get("skills") or []) if s.get("name")],
+                    filename=filename,
+                )
+            )
+        except Exception:
+            pass
+    return parsed_res
 
 @app.get("/api/courses")
 async def list_courses(query: str = "", level: Optional[str] = None, category: Optional[str] = None):
@@ -1938,8 +2031,46 @@ Best regards,
 
 
 @app.api_route("/api/rag/query", methods=["GET", "POST"])
-def rag_query(q: str = "", prompt: str = "", category: str = "all"):
+async def rag_query(q: str = "", prompt: str = "", category: str = "all", top_k: int = 5):
     query = (prompt or q or "Which jobs match my skills?").strip()
+    effective_k = max(1, min(15, int(top_k or 5)))
+
+    try:
+        rag_res = await anyio.to_thread.run_sync(
+            lambda: retrieve_rag_context(
+                query=query,
+                collection_key="rag",
+                top_k=effective_k,
+                category=category,
+            )
+        )
+        matches = rag_res["matches"]
+        if matches:
+            top_matches = [
+                {
+                    "id": m["id"],
+                    "category": (m["metadata"] or {}).get("category", "General"),
+                    "topic": (m["metadata"] or {}).get("title") or m["id"],
+                    "content": m["text"],
+                    "similarity": m["similarity"],
+                }
+                for m in matches
+            ]
+            context_str = "\n".join([f"- {m['topic']}: {m['content']}" for m in top_matches])
+            return {
+                "success": True,
+                "query": query,
+                "category": category,
+                "grounded_context": context_str,
+                "answer": f"🤖 AutoHire RAG Assistant Answer:\nBased on our grounded vector knowledge base:\n{context_str}\n\nRecommended Action: Apply these guidelines directly to your candidate profile to boost interview odds!",
+                "matches": top_matches,
+                "backend": rag_res["backend"],
+                "collection": rag_res["collection"],
+                "embedding_model": rag_res["embedding_model"],
+                "embedding_dimension": rag_res["embedding_dimension"],
+            }
+    except Exception:
+        pass
 
     knowledge_base = [
         {"id": "dsa-guide", "category": "Engineering", "topic": "DSA & Algorithms", "content": "Master HashMaps, Trees, Graphs, and Dynamic Programming. Practice 50+ LeetCode problems for technical interview readiness."},
@@ -1962,6 +2093,7 @@ def rag_query(q: str = "", prompt: str = "", category: str = "all"):
     top_matches = [m[1] for m in matches[:3]]
 
     context_str = "\n".join([f"- {m['topic']}: {m['content']}" for m in top_matches])
+    backend = get_active_vector_backend()
 
     return {
         "success": True,
@@ -1969,14 +2101,51 @@ def rag_query(q: str = "", prompt: str = "", category: str = "all"):
         "category": category,
         "grounded_context": context_str,
         "answer": f"🤖 AutoHire RAG Assistant Answer:\nBased on our grounded vector knowledge base:\n{context_str}\n\nRecommended Action: Apply these guidelines directly to your candidate profile to boost interview odds!",
-        "matches": top_matches
+        "matches": top_matches,
+        "backend": backend,
+        "embedding_model": BGE_MODEL_NAME if backend == "bge" else MINILM_MODEL_NAME,
+        "embedding_dimension": BGE_DIMENSION if backend == "bge" else MINILM_DIMENSION,
     }
 
 
 @app.get("/api/rag/search")
-def rag_search(q: str = "", prompt: str = "", k: int = 5, category: str = "all"):
-    query = (prompt or q or "").strip().lower()
-    
+async def rag_search(q: str = "", prompt: str = "", k: int = 5, category: str = "all"):
+    query = (prompt or q or "").strip()
+    effective_k = max(1, min(20, int(k or 5)))
+
+    if query:
+        try:
+            rag_res = await anyio.to_thread.run_sync(
+                lambda: retrieve_rag_context(
+                    query=query,
+                    collection_key="rag",
+                    top_k=effective_k,
+                    category=category,
+                )
+            )
+            results = [
+                {
+                    "id": m["id"],
+                    "title": (m["metadata"] or {}).get("title") or m["id"],
+                    "category": (m["metadata"] or {}).get("category", "General"),
+                    "similarityScore": f"{round(m['similarity'] * 100)}%",
+                    "similarity": m["similarity"],
+                }
+                for m in rag_res["matches"]
+            ]
+            return {
+                "success": True,
+                "query": query,
+                "count": len(results),
+                "results": results,
+                "backend": rag_res["backend"],
+                "embedding_model": rag_res["embedding_model"],
+                "embedding_dimension": rag_res["embedding_dimension"],
+            }
+        except Exception:
+            pass
+
+    query_low = query.lower()
     docs = [
         {"id": "doc-1", "title": "Data Structures & Algorithms Mastery", "category": "Engineering", "content": "Arrays, Trees, Graphs, HashMaps, Dynamic Programming patterns."},
         {"id": "doc-2", "title": "Figma UI/UX & Visual Systems", "category": "Arts", "content": "Interactive wireframes, auto-layout components, typography guidelines."},
@@ -1984,7 +2153,7 @@ def rag_search(q: str = "", prompt: str = "", k: int = 5, category: str = "all")
         {"id": "doc-4", "title": "CS Curriculum & Pedagogy", "category": "Teaching", "content": "Interactive programming lesson plans, lab assessments, student mentorship."}
     ]
 
-    q_words = set(re.findall(r"\w+", query))
+    q_words = set(re.findall(r"\w+", query_low))
     scored = []
 
     for d in docs:
@@ -1993,7 +2162,7 @@ def rag_search(q: str = "", prompt: str = "", k: int = 5, category: str = "all")
         scored.append({"id": d["id"], "title": d["title"], "category": d["category"], "similarityScore": f"{round(score * 100)}%"})
 
     scored.sort(key=lambda x: int(x["similarityScore"].replace("%", "")), reverse=True)
-    return {"success": True, "query": query, "count": len(scored[:k]), "results": scored[:k]}
+    return {"success": True, "query": query_low, "count": len(scored[:effective_k]), "results": scored[:effective_k]}
 
 
 @app.post("/api/rag/analyze")

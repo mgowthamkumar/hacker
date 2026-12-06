@@ -26,7 +26,7 @@ class BackendRealFlowTests(unittest.TestCase):
         self.assertTrue(data["success"])
         self.assertIn("chunks", data)
         self.assertGreater(len(data["chunks"]), 0)
-        self.assertEqual(data["telemetry"]["vector_dimension"], 384)
+        self.assertEqual(data["telemetry"]["vector_dimension"], 768)
         
         # Verify extracted attributes
         extracted = data["data"]

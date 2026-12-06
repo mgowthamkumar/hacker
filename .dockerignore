@@ -1,0 +1,15 @@
+.git/
+.venv/
+venv/
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.vercel/
+.env
+.env.*
+!.env.example
+backups/
+uploads/
+tmp_*/
+*.log

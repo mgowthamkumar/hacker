@@ -1,0 +1,50 @@
+{
+  "active_backend": "bge",
+  "verified": true,
+  "bge_ready": true,
+  "migrated_at": "2026-12-06T15:51:44Z",
+  "validation": {
+    "valid": true,
+    "errors": [],
+    "collections": {
+      "autohire_minilm_v1": {
+        "exists": true,
+        "count": 1449,
+        "expected_min_count": 1449,
+        "verified_dimensions": [
+          384
+        ],
+        "hnsw_space": "cosine"
+      },
+      "autohire_rag_bge_base_v1": {
+        "exists": true,
+        "count": 234,
+        "expected_min_count": 234,
+        "verified_dimensions": [
+          768
+        ],
+        "hnsw_space": "cosine"
+      },
+      "autohire_jobs_bge_base_v1": {
+        "exists": true,
+        "count": 1207,
+        "expected_min_count": 1207,
+        "verified_dimensions": [
+          768
+        ],
+        "hnsw_space": "cosine"
+      },
+      "autohire_resumes_bge_base_v1": {
+        "exists": true,
+        "count": 15,
+        "expected_min_count": 8,
+        "verified_dimensions": [
+          768
+        ],
+        "hnsw_space": "cosine"
+      }
+    }
+  },
+  "duration_seconds": 29.16,
+  "switched_at": "2026-12-06T15:14:21Z"
+}

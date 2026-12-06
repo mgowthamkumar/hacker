@@ -124,6 +124,11 @@ const jobsHost = process.env.JOBS_BACKEND_HOST || "127.0.0.1";
 const jobsBackendPort = process.env.JOBS_BACKEND_PORT || "5501";
 const RAILWAY_BACKEND_URL = (process.env.RAILWAY_BACKEND_URL || "https://hacker-production-c3c633b9.up.railway.app").replace(/\/+$/, "");
 
+function getLocalPythonPorts(preferredPort) {
+    const candidates = [preferredPort, jobsBackendPort].map(p => String(p || "").trim()).filter(Boolean);
+    return Array.from(new Set(candidates));
+}
+
 function startJobsBackend() {
     freePortIfInUse(jobsBackendPort);
     const pythonCommand = resolvePythonCommand();
@@ -168,7 +173,7 @@ app.use(express.json());
 app.use(express.static(__dirname));
 
 
-app.get("/health", (req, res) => {
+app.get(["/health", "/api/health"], (req, res) => {
     res.json({
         status: "ok",
         railwayBackendUrl: RAILWAY_BACKEND_URL
@@ -624,15 +629,16 @@ app.get("/api/jobs", async (req, res) => {
     }
 });
 
-// Proxy RAG Chat Requests (/api/chat -> Local main.py :8000 or Railway FastAPI Backend)
+// Proxy RAG Chat Requests (/api/chat -> Local Python Backend or Railway FastAPI Backend)
 app.post("/api/chat", express.json(), async (req, res) => {
     const payload = req.body || {};
     const targets = isVercelRuntime()
         ? [`${RAILWAY_BACKEND_URL}/api/chat`]
-        : [
+        : Array.from(new Set([
             `http://127.0.0.1:${process.env.RAG_CHAT_PORT || "8000"}/api/chat`,
+            `http://127.0.0.1:${jobsBackendPort}/api/chat`,
             `${RAILWAY_BACKEND_URL}/api/chat`
-        ];
+        ]));
 
     for (const targetUrl of targets) {
         try {
@@ -696,51 +702,52 @@ app.post(["/api/rag/analyze", "/api/analyzer", "/analyzer"], memoryUpload.single
             return res.json(enrichedRag);
         }
 
-        // 2. Try local Python FastAPI Backend (app1.py on port 5503) when running locally
+        // 2. Try local Python FastAPI Backend (consolidated backendreal :5501 or split app1 :5503) when running locally
         if (!isVercelRuntime()) {
-            try {
-                const analyzerPort = process.env.ANALYZER_PORT || "5503";
-                const formData = new FormData();
-                if (req.file && req.file.buffer) {
-                    const blob = new Blob([req.file.buffer], {
-                        type: req.file.mimetype || "application/octet-stream"
-                    });
-                    formData.append("file", blob, filename);
-                }
-                if (resumeText) {
-                    formData.append("resume_text", resumeText);
-                }
-                if (companySkills) {
-                    formData.append("company_skills", companySkills);
-                }
-
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/analyzer`, {
-                    method: "POST",
-                    body: formData,
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-
-                if (upstream.ok) {
-                    const pyResult = await upstream.json();
-                    if (pyResult && pyResult.is_valid_resume === false) {
-                        return res.json(pyResult);
+            for (const pyPort of getLocalPythonPorts(process.env.ANALYZER_PORT || "5503")) {
+                try {
+                    const formData = new FormData();
+                    if (req.file && req.file.buffer) {
+                        const blob = new Blob([req.file.buffer], {
+                            type: req.file.mimetype || "application/octet-stream"
+                        });
+                        formData.append("file", blob, filename);
                     }
-                    return res.json({
-                        ...enrichedRag,
-                        ...pyResult,
-                        domain: pyResult.domain || enrichedRag.domain,
-                        predicted_domain: pyResult.predicted_domain || enrichedRag.predicted_domain,
-                        hackathon_odds: pyResult.hackathon_odds || enrichedRag.hackathon_odds,
-                        internship_odds: pyResult.internship_odds || enrichedRag.internship_odds,
-                        curriculum_alignment: pyResult.curriculum_alignment || enrichedRag.curriculum_alignment
+                    if (resumeText) {
+                        formData.append("resume_text", resumeText);
+                    }
+                    if (companySkills) {
+                        formData.append("company_skills", companySkills);
+                    }
+
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 3500);
+
+                    const upstream = await fetch(`http://127.0.0.1:${pyPort}/analyzer`, {
+                        method: "POST",
+                        body: formData,
+                        signal: controller.signal
                     });
+                    clearTimeout(timeoutId);
+
+                    if (upstream.ok) {
+                        const pyResult = await upstream.json();
+                        if (pyResult && pyResult.is_valid_resume === false) {
+                            return res.json(pyResult);
+                        }
+                        return res.json({
+                            ...enrichedRag,
+                            ...pyResult,
+                            domain: pyResult.domain || enrichedRag.domain,
+                            predicted_domain: pyResult.predicted_domain || enrichedRag.predicted_domain,
+                            hackathon_odds: pyResult.hackathon_odds || enrichedRag.hackathon_odds,
+                            internship_odds: pyResult.internship_odds || enrichedRag.internship_odds,
+                            curriculum_alignment: pyResult.curriculum_alignment || enrichedRag.curriculum_alignment
+                        });
+                    }
+                } catch (pyErr) {
+                    // Try next local Python port or fall back to Node RAG analysis
                 }
-            } catch (pyErr) {
-                // Python service offline — fall back to Node RAG analysis
             }
         }
 
@@ -865,23 +872,24 @@ app.post(["/api/resume/parse-autofill", "/api/rag/resume-autofill"], memoryUploa
 // --- Official Curriculum & Courses API Routes (courses.csv Dataset) ---
 app.get("/api/courses", async (req, res) => {
     try {
-        const analyzerPort = process.env.ANALYZER_PORT || "5503";
         const q = req.query.query || "";
         const lvl = req.query.level || "";
         const cat = req.query.category || "";
 
         if (!isVercelRuntime()) {
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 2000);
-                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses?query=${encodeURIComponent(q)}&level=${encodeURIComponent(lvl)}&category=${encodeURIComponent(cat)}`, {
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-                if (upstream.ok) {
-                    return res.json(await upstream.json());
-                }
-            } catch (e) {}
+            for (const pyPort of getLocalPythonPorts(process.env.ANALYZER_PORT || "5503")) {
+                try {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 2000);
+                    const upstream = await fetch(`http://127.0.0.1:${pyPort}/api/courses?query=${encodeURIComponent(q)}&level=${encodeURIComponent(lvl)}&category=${encodeURIComponent(cat)}`, {
+                        signal: controller.signal
+                    });
+                    clearTimeout(timeoutId);
+                    if (upstream.ok) {
+                        return res.json(await upstream.json());
+                    }
+                } catch (e) {}
+            }
         }
 
         const courses = (ragEngine.coursesData || []).filter(c => {
@@ -913,21 +921,22 @@ app.get("/api/courses", async (req, res) => {
 
 app.get("/api/courses/:course_name/subjects", async (req, res) => {
     try {
-        const analyzerPort = process.env.ANALYZER_PORT || "5503";
         const courseName = req.params.course_name;
 
         if (!isVercelRuntime()) {
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 2000);
-                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses/${encodeURIComponent(courseName)}/subjects`, {
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-                if (upstream.ok) {
-                    return res.json(await upstream.json());
-                }
-            } catch (e) {}
+            for (const pyPort of getLocalPythonPorts(process.env.ANALYZER_PORT || "5503")) {
+                try {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 2000);
+                    const upstream = await fetch(`http://127.0.0.1:${pyPort}/api/courses/${encodeURIComponent(courseName)}/subjects`, {
+                        signal: controller.signal
+                    });
+                    clearTimeout(timeoutId);
+                    if (upstream.ok) {
+                        return res.json(await upstream.json());
+                    }
+                } catch (e) {}
+            }
         }
 
         const found = (ragEngine.coursesData || []).find(c => c.name.toLowerCase() === courseName.toLowerCase());
@@ -946,7 +955,6 @@ app.get("/api/courses/:course_name/subjects", async (req, res) => {
 
 app.post("/api/courses/audit-custom", memoryUpload.single("file"), async (req, res) => {
     try {
-        const analyzerPort = process.env.ANALYZER_PORT || "5503";
         const targetCourse = req.body ? (req.body.target_course || "") : "";
         let resumeText = req.body ? (req.body.resume_text || "") : "";
 
@@ -958,29 +966,31 @@ app.post("/api/courses/audit-custom", memoryUpload.single("file"), async (req, r
         }
 
         if (!isVercelRuntime()) {
-            try {
-                const formData = new FormData();
-                formData.append("target_course", targetCourse);
-                if (resumeText) formData.append("resume_text", resumeText);
-                if (req.file && req.file.buffer) {
-                    const blob = new Blob([req.file.buffer], {
-                        type: req.file.mimetype || "application/octet-stream"
-                    });
-                    formData.append("file", blob, req.file.originalname || "resume.pdf");
-                }
+            for (const pyPort of getLocalPythonPorts(process.env.ANALYZER_PORT || "5503")) {
+                try {
+                    const formData = new FormData();
+                    formData.append("target_course", targetCourse);
+                    if (resumeText) formData.append("resume_text", resumeText);
+                    if (req.file && req.file.buffer) {
+                        const blob = new Blob([req.file.buffer], {
+                            type: req.file.mimetype || "application/octet-stream"
+                        });
+                        formData.append("file", blob, req.file.originalname || "resume.pdf");
+                    }
 
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 3500);
-                const upstream = await fetch(`http://127.0.0.1:${analyzerPort}/api/courses/audit-custom`, {
-                    method: "POST",
-                    body: formData,
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-                if (upstream.ok) {
-                    return res.json(await upstream.json());
-                }
-            } catch (e) {}
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 3500);
+                    const upstream = await fetch(`http://127.0.0.1:${pyPort}/api/courses/audit-custom`, {
+                        method: "POST",
+                        body: formData,
+                        signal: controller.signal
+                    });
+                    clearTimeout(timeoutId);
+                    if (upstream.ok) {
+                        return res.json(await upstream.json());
+                    }
+                } catch (e) {}
+            }
         }
 
         const audit = ragEngine.auditCourseInRag(targetCourse, resumeText);
@@ -1095,6 +1105,26 @@ ${name}`;
 app.all("/api/rag/query", express.json(), async (req, res) => {
     const query = req.query.q || req.query.prompt || (req.body && (req.body.q || req.body.prompt)) || "Which jobs match my skills?";
     const category = req.query.category || (req.body && req.body.category) || "all";
+
+    if (!isVercelRuntime()) {
+        for (const pyPort of getLocalPythonPorts(process.env.ANALYZER_PORT || "5503")) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 1500);
+                const upstream = await fetch(
+                    `http://127.0.0.1:${pyPort}/api/rag/query?prompt=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}`,
+                    { signal: controller.signal }
+                );
+                clearTimeout(timeoutId);
+                if (upstream.ok) {
+                    return res.json(await upstream.json());
+                }
+            } catch (_) {
+                // Fall back cleanly to Node RAG engine when Python backends are offline
+            }
+        }
+    }
+
     const result = await ragEngine.answerQueryWithRag(query, category);
     return res.json(result);
 });
@@ -1103,6 +1133,26 @@ app.get("/api/rag/search", async (req, res) => {
     const query = req.query.q || req.query.prompt || "";
     const k = parseInt(req.query.k || 5, 10);
     const category = req.query.category || "all";
+
+    if (!isVercelRuntime() && query.trim()) {
+        for (const pyPort of getLocalPythonPorts(process.env.ANALYZER_PORT || "5503")) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 1500);
+                const upstream = await fetch(
+                    `http://127.0.0.1:${pyPort}/api/rag/search?q=${encodeURIComponent(query)}&k=${encodeURIComponent(k)}&category=${encodeURIComponent(category)}`,
+                    { signal: controller.signal }
+                );
+                clearTimeout(timeoutId);
+                if (upstream.ok) {
+                    return res.json(await upstream.json());
+                }
+            } catch (_) {
+                // Fall back cleanly to Node RAG engine when Python backends are offline
+            }
+        }
+    }
+
     const matches = ragEngine.similaritySearch(query, k, category);
     return res.json({
         success: true,
@@ -2290,8 +2340,10 @@ if (require.main === module) {
         console.log("Server Running");
         console.log(`Local: http://localhost:${PORT}/register.html`);
         console.log(`Network Mobile: http://0.0.0.0:${PORT}/register.html`);
-        startAnalyzerBackend();
         startJobsBackend();
+        if (process.env.AUTOHIRE_SPLIT_PYTHON === "true") {
+            startAnalyzerBackend();
+        }
     });
 
     server.on("error", error => {

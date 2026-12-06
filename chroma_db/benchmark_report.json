@@ -1,0 +1,287 @@
+{
+  "generated_at": "2026-12-06T15:38:31Z",
+  "chunk_evaluation": [
+    {
+      "chunk_size": 150,
+      "chunk_overlap": 20,
+      "chunks_generated": 5,
+      "avg_chunk_chars": 139.6,
+      "min_chunk_chars": 127,
+      "max_chunk_chars": 147
+    },
+    {
+      "chunk_size": 280,
+      "chunk_overlap": 35,
+      "chunks_generated": 3,
+      "avg_chunk_chars": 233.0,
+      "min_chunk_chars": 165,
+      "max_chunk_chars": 274
+    },
+    {
+      "chunk_size": 400,
+      "chunk_overlap": 60,
+      "chunks_generated": 3,
+      "avg_chunk_chars": 240.7,
+      "min_chunk_chars": 71,
+      "max_chunk_chars": 391
+    }
+  ],
+  "models": {
+    "minilm": {
+      "model_name": "all-MiniLM-L6-v2",
+      "dimension": 384,
+      "load_time_seconds": 19.157,
+      "rss_after_load_mb": 526.73,
+      "precision_at_3": 0.3667,
+      "precision_at_5": 0.26,
+      "recall_at_3": 0.85,
+      "recall_at_5": 0.95,
+      "mrr": 1.0,
+      "avg_latency_ms": 89.0,
+      "p95_latency_ms": 433.09,
+      "mean_relevant_similarity": 0.5955,
+      "mean_irrelevant_similarity": 0.1815,
+      "similarity_margin": 0.414,
+      "details": [
+        {
+          "id": "q_logout",
+          "top3_ids": [
+            "main::doc_2",
+            "course::115_5658378730",
+            "course::43_c482c204ca"
+          ],
+          "top1_similarity": 0.6226,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 433.09
+        },
+        {
+          "id": "q_avatar",
+          "top3_ids": [
+            "main::doc_3",
+            "main::doc_1",
+            "kb::arts-design"
+          ],
+          "top1_similarity": 0.7135,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 60.49
+        },
+        {
+          "id": "q_alice",
+          "top3_ids": [
+            "main::doc_0",
+            "main::doc_1",
+            "course::167_ee953e43ab"
+          ],
+          "top1_similarity": 0.604,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 55.98
+        },
+        {
+          "id": "q_distributed",
+          "top3_ids": [
+            "kb::sys-design",
+            "kb::resume-metrics",
+            "kb::dsa-guide"
+          ],
+          "top1_similarity": 0.41,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 49.28
+        },
+        {
+          "id": "q_medical_ai",
+          "top3_ids": [
+            "kb::medical-care",
+            "course::192_24871b793b",
+            "course::183_6d880c8c2e"
+          ],
+          "top1_similarity": 0.5112,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 38.72
+        },
+        {
+          "id": "q_resume_impact",
+          "top3_ids": [
+            "kb::resume-metrics",
+            "kb::resume-ats",
+            "app::seed_0"
+          ],
+          "top1_similarity": 0.4395,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 54.08
+        },
+        {
+          "id": "q_job_rag_ai",
+          "top3_ids": [
+            "catalog::ai_ml",
+            "opp::da62f83e5085df48aafae757",
+            "opp::b03496278e4ab0301d6732f4"
+          ],
+          "top1_similarity": 0.6895,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 91.96
+        },
+        {
+          "id": "q_job_k8s",
+          "top3_ids": [
+            "catalog::devops",
+            "opp::a418c5f5eee9eeb16e638946",
+            "opp::ef26bdc0f51b57f48ddd330c"
+          ],
+          "top1_similarity": 0.6887,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 44.42
+        },
+        {
+          "id": "q_job_design",
+          "top3_ids": [
+            "catalog::ui_ux",
+            "opp::023324b7693ebac5167baff3",
+            "opp::7e3b126fd3bebc62c1c4a7b2"
+          ],
+          "top1_similarity": 0.6129,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 29.78
+        },
+        {
+          "id": "q_job_finance",
+          "top3_ids": [
+            "catalog::financial_analyst",
+            "catalog::business_analyst",
+            "opp::eafb7a30cc957a119ec545d8"
+          ],
+          "top1_similarity": 0.6626,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 32.17
+        }
+      ]
+    },
+    "bge": {
+      "model_name": "BAAI/bge-base-en-v1.5",
+      "dimension": 768,
+      "load_time_seconds": 1.4,
+      "rss_after_load_mb": 989.5,
+      "precision_at_3": 0.4333,
+      "precision_at_5": 0.26,
+      "recall_at_3": 0.95,
+      "recall_at_5": 0.95,
+      "mrr": 0.95,
+      "avg_latency_ms": 80.1,
+      "p95_latency_ms": 204.55,
+      "mean_relevant_similarity": 0.6772,
+      "mean_irrelevant_similarity": 0.4511,
+      "similarity_margin": 0.2261,
+      "details": [
+        {
+          "id": "q_logout",
+          "top3_ids": [
+            "main::doc_2",
+            "main::doc_1",
+            "main::doc_0"
+          ],
+          "top1_similarity": 0.6688,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 204.55
+        },
+        {
+          "id": "q_avatar",
+          "top3_ids": [
+            "main::doc_3",
+            "app::seed_0",
+            "main::doc_0"
+          ],
+          "top1_similarity": 0.7806,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 95.96
+        },
+        {
+          "id": "q_alice",
+          "top3_ids": [
+            "main::doc_0",
+            "course::101_e2da13f53d",
+            "course::117_25f48b8694"
+          ],
+          "top1_similarity": 0.5601,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 55.47
+        },
+        {
+          "id": "q_distributed",
+          "top3_ids": [
+            "kb::sys-design",
+            "kb::dsa-guide",
+            "course::118_0441760cb6"
+          ],
+          "top1_similarity": 0.6709,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 58.09
+        },
+        {
+          "id": "q_medical_ai",
+          "top3_ids": [
+            "kb::medical-care",
+            "course::184_566e536d4e",
+            "course::183_6d880c8c2e"
+          ],
+          "top1_similarity": 0.6736,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 48.02
+        },
+        {
+          "id": "q_resume_impact",
+          "top3_ids": [
+            "kb::resume-ats",
+            "kb::resume-metrics",
+            "kb::resume-verbs"
+          ],
+          "top1_similarity": 0.5974,
+          "reciprocal_rank": 0.5,
+          "latency_ms": 43.05
+        },
+        {
+          "id": "q_job_rag_ai",
+          "top3_ids": [
+            "catalog::ai_ml",
+            "opp::da62f83e5085df48aafae757",
+            "opp::b03496278e4ab0301d6732f4"
+          ],
+          "top1_similarity": 0.7389,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 91.72
+        },
+        {
+          "id": "q_job_k8s",
+          "top3_ids": [
+            "catalog::devops",
+            "opp::a418c5f5eee9eeb16e638946",
+            "opp::ef26bdc0f51b57f48ddd330c"
+          ],
+          "top1_similarity": 0.7312,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 57.67
+        },
+        {
+          "id": "q_job_design",
+          "top3_ids": [
+            "catalog::ui_ux",
+            "catalog::brand_lead",
+            "opp::3d3e937f6ab7196c3f100a2f"
+          ],
+          "top1_similarity": 0.6544,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 65.38
+        },
+        {
+          "id": "q_job_finance",
+          "top3_ids": [
+            "catalog::financial_analyst",
+            "catalog::business_analyst",
+            "opp::0b4cbfed807c3136d4e6afed"
+          ],
+          "top1_similarity": 0.7158,
+          "reciprocal_rank": 1.0,
+          "latency_ms": 81.14
+        }
+      ]
+    }
+  }
+}

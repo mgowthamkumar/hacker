@@ -1,3 +1,16 @@
 .vercel
 __pycache__/
 *.pyc
+*.pyo
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+node_modules/
+.pytest_cache/
+backups/
+uploads/
+applications.json
+tmp_*/
+*.log
