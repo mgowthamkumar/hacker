@@ -2,25 +2,33 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-ENV AUTOHIRE_DATA_DIR=/app/data \
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AUTOHIRE_DATA_DIR=/app/data \
     HF_HOME=/app/data/.cache/huggingface \
     SENTENCE_TRANSFORMERS_HOME=/app/data/.cache/huggingface \
     AUTOHIRE_CHROMA_DIR=/app/data/chroma_db \
-    AUTOHIRE_PRELOAD_MODEL=true \
+    AUTOHIRE_PRELOAD_MODEL=false \
+    AUTOHIRE_EMBED_BATCH_SIZE=8 \
+    AUTOHIRE_ENABLE_SPACY=false \
     HOST=0.0.0.0
 
-# Install system deps
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
-
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY . /app
+# Install CPU-only PyTorch wheel first (avoids ~2 GB CUDA runtime bloat on Linux), then remaining deps
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
+    && pip install --no-cache-dir -r /app/requirements.txt
 
-RUN mkdir -p /app/data
+# Non-root user for container security
+RUN adduser --disabled-password --gecos "" appuser \
+    && mkdir -p /app/data \
+    && chown -R appuser:appuser /app
+
+COPY --chown=appuser:appuser . /app
+
+USER appuser
 
 EXPOSE 5501
 
-# Use single worker to keep BGE Base model memory footprint bounded per container.
-# Bind 0.0.0.0 by default inside the container so Railway/platform ingress can reach PORT.
+# Single worker bounds BGE Base memory footprint per container; binds $PORT on 0.0.0.0.
 CMD ["sh", "-c", "uvicorn backendreal:app --host ${HOST:-0.0.0.0} --port ${PORT:-5501} --workers 1"]

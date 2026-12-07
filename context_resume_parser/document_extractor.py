@@ -4,6 +4,7 @@ adaptive multi-column reading order reconstruction, section segmentation, and mu
 import io
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from functools import lru_cache
 from statistics import median
@@ -517,6 +518,9 @@ def _reconstruct_positioned_tokens(
     return ordered, detected_cols
 
 
+_OCR_SEMAPHORE = threading.BoundedSemaphore(max(1, int(os.getenv("AUTOHIRE_OCR_MAX_CONCURRENCY", "1"))))
+
+
 @lru_cache(maxsize=1)
 def _get_rapidocr_engine():
     """Lazy-cached offline RapidOCR engine for scanned/outlined PDF fallback."""
@@ -627,8 +631,6 @@ def _extract_pdf_with_pymupdf(
                 all_line_meta.append(item)
 
             if extra_link_lines:
-                insert_pos = len(all_line_meta)
-                # Insert right before section body if possible (kept at end of page lines cleanly tagged)
                 for ex in extra_link_lines:
                     all_line_meta.append(
                         {
@@ -640,22 +642,6 @@ def _extract_pdf_with_pymupdf(
                             "extraction_method": "pymupdf_hyperlink",
                         }
                     )
-
-            # Extract tables via PyMuPDF find_tables if supported
-            try:
-                tf = page.find_tables()
-                if tf and tf.tables:
-                    for t in tf.tables:
-                        rows = t.extract() or []
-                        cleaned = [
-                            [str(c or "").replace("\n", " ").strip() for c in r]
-                            for r in rows
-                            if r and any(str(c or "").strip() for c in r)
-                        ]
-                        if cleaned:
-                            tables.append(cleaned)
-            except Exception:
-                pass
 
     return all_line_meta, tables, max_cols, page_count
 
@@ -748,6 +734,7 @@ def _extract_pdf_with_ocr(
     if ocr_engine is None:
         return [], 1, 0
 
+    import gc
     import numpy as np
     import pymupdf
     from PIL import Image
@@ -763,7 +750,13 @@ def _extract_pdf_with_ocr(
             pix = page.get_pixmap(dpi=200, alpha=False)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
             img_arr = np.array(img)
-            result, _ = ocr_engine(img_arr)
+            pix_w, pix_h = float(pix.width), float(pix.height)
+            pix = None
+            img.close()
+            del img
+            with _OCR_SEMAPHORE:
+                result, _ = ocr_engine(img_arr)
+            del img_arr
             if not result:
                 continue
 
@@ -785,14 +778,16 @@ def _extract_pdf_with_ocr(
                         "bold": False,
                     }
                 )
+            del result
 
-            ordered, cols = _reconstruct_positioned_tokens(tokens, float(pix.width), float(pix.height))
+            ordered, cols = _reconstruct_positioned_tokens(tokens, pix_w, pix_h)
             max_cols = max(max_cols, cols)
             for item in ordered:
                 item["page_number"] = p_idx
                 item["extraction_method"] = "ocr_rapidocr"
                 all_line_meta.append(item)
 
+    gc.collect()
     return all_line_meta, max_cols, page_count
 
 
@@ -843,18 +838,19 @@ def extract_document_with_layout(
         except Exception:
             best_meta = []
 
-        # 2. pdfplumber complement / fallback (especially great for bordered PDF tables & validation)
-        try:
-            plumber_meta, plumber_tables, p_cols, p_cnt = _extract_pdf_with_pdfplumber(file_bytes)
-            if plumber_tables and not tables:
-                tables.extend(plumber_tables)
-            if _is_poor_pdf_extraction(best_meta, page_count) and not _is_poor_pdf_extraction(plumber_meta, p_cnt):
-                best_meta = plumber_meta
-                best_cols = p_cols
-                page_count = p_cnt or page_count
-                method = "pdfplumber_layout"
-        except Exception:
-            pass
+        # 2. pdfplumber fallback ONLY when PyMuPDF extraction was poor or incomplete
+        if _is_poor_pdf_extraction(best_meta, page_count):
+            try:
+                plumber_meta, plumber_tables, p_cols, p_cnt = _extract_pdf_with_pdfplumber(file_bytes)
+                if plumber_tables and not tables:
+                    tables.extend(plumber_tables)
+                if not _is_poor_pdf_extraction(plumber_meta, p_cnt):
+                    best_meta = plumber_meta
+                    best_cols = p_cols
+                    page_count = p_cnt or page_count
+                    method = "pdfplumber_layout"
+            except Exception:
+                pass
 
         # 3. pypdf fallback if both primary layout engines failed
         if _is_poor_pdf_extraction(best_meta, page_count):

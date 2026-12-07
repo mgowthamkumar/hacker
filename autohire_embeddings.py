@@ -28,7 +28,7 @@ BGE_QUERY_INSTRUCTION = os.getenv(
 MINILM_MODEL_NAME = os.getenv("AUTOHIRE_LEGACY_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
 MINILM_DIMENSION = 384
 
-DEFAULT_BATCH_SIZE = max(1, int(os.getenv("AUTOHIRE_EMBED_BATCH_SIZE", "32")))
+DEFAULT_BATCH_SIZE = max(1, int(os.getenv("AUTOHIRE_EMBED_BATCH_SIZE", "8")))
 
 
 def configure_local_hf_cache() -> str:
@@ -222,6 +222,7 @@ class _ModelManager:
 
 
 _MANAGER = _ModelManager()
+_INFERENCE_SEMAPHORE = threading.BoundedSemaphore(max(1, int(os.getenv("AUTOHIRE_EMBED_MAX_CONCURRENCY", "1"))))
 
 
 def get_bge_model():
@@ -257,14 +258,15 @@ def _encode_validated_batch(model: Any, items: Sequence[str], expected_dim: int,
 
         inference_ctx = nullcontext()
 
-    with inference_ctx:
-        raw = model.encode(
-            list(items),
-            batch_size=max(1, int(batch_size or DEFAULT_BATCH_SIZE)),
-            normalize_embeddings=True,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-        )
+    with _INFERENCE_SEMAPHORE:
+        with inference_ctx:
+            raw = model.encode(
+                list(items),
+                batch_size=max(1, int(batch_size or DEFAULT_BATCH_SIZE)),
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
     validated = _validate_vectors(raw, expected_dim, expect_normalized=True)
     if len(items) >= DEFAULT_BATCH_SIZE:
         gc.collect()

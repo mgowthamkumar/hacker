@@ -289,6 +289,8 @@ def parse_and_embed_resume(
     raw_text: str = "",
     filename: str = "resume.pdf",
     file_bytes: Optional[bytes] = None,
+    pre_extracted_layout: Optional[Dict[str, Any]] = None,
+    compute_embeddings: bool = True,
 ) -> Dict[str, Any]:
     """
     End-to-end Context-Aware Document Intelligence & RAG Processing with separated pipeline stages:
@@ -302,9 +304,11 @@ def parse_and_embed_resume(
     8. Auto-fill eligibility (ONLY verified high-confidence fields on valid resumes/CVs)
     """
     clean_text = (raw_text or "").strip()
-    layout_info: Optional[Dict[str, Any]] = None
-    if file_bytes:
+    layout_info: Optional[Dict[str, Any]] = pre_extracted_layout
+    if layout_info is None and file_bytes:
         layout_info = extract_document_with_layout(file_bytes, filename=filename)
+
+    if layout_info is not None:
         extracted_file_text = layout_info["text"]
         extra_text_present = bool(clean_text and extracted_file_text)
         if extracted_file_text:
@@ -364,7 +368,7 @@ def parse_and_embed_resume(
     vector_norm = 0.0
     embeddings_generated = False
 
-    if allow and chunks and os.getenv("AUTOHIRE_COMPUTE_REAL_EMBEDDINGS", "true").lower() in {"1", "true", "yes"}:
+    if compute_embeddings and allow and chunks and os.getenv("AUTOHIRE_COMPUTE_REAL_EMBEDDINGS", "true").lower() in {"1", "true", "yes"}:
         try:
             texts_to_embed = [str(c.get("content") or "").strip() for c in chunks[:6] if str(c.get("content") or "").strip()]
             if texts_to_embed:

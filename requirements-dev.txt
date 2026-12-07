@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Testing and optional local NLP development dependencies
+pytest>=8.0.0
+spacy>=3.8.0

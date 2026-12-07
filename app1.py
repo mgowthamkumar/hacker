@@ -11,7 +11,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from fastapi.responses import FileResponse, HTMLResponse
-from context_resume_parser.document_extractor import analyze_document_structure, extract_text_and_tables_from_bytes
+from context_resume_parser.document_extractor import analyze_document_structure, extract_document_with_layout, extract_text_and_tables_from_bytes
 from context_resume_parser.parser import parse_resume_context_aware
 from resume_profile_utils import parse_and_embed_resume
 from autohire_chroma import (
@@ -1513,16 +1513,24 @@ def calculate_probabilities_and_roadmap(raw_text: str, detected_skills: List[str
 async def analyze_resume(
     file: Optional[UploadFile] = File(None),
     resume_text: str = Form(""),
-    company_skills: str = Form("")
+    company_skills: str = Form(""),
+    target_skills: str = Form("")
 ):
     raw_text = ""
-    file_contents: Optional[bytes] = None
+    pre_layout = None
     if file:
         try:
             file_contents = await file.read()
-            raw_text = extract_text_from_file(file_contents, file.filename)
+            pre_layout = await anyio.to_thread.run_sync(
+                lambda: extract_document_with_layout(file_contents, filename=file.filename or "resume.pdf")
+            )
+            extracted = (pre_layout.get("text") or "").strip() if pre_layout else ""
+            if len(extracted) < 3:
+                extracted = file.filename or "resume.pdf"
+            raw_text = clean_resume_text(extracted)
         except Exception:
             raw_text = ""
+            pre_layout = None
 
     if not raw_text.strip() and resume_text.strip():
         raw_text = resume_text.strip()
@@ -1530,11 +1538,14 @@ async def analyze_resume(
     if not raw_text.strip():
         raw_text = "Missing document text"
 
-    # 1. Separate Context-Aware Parsing (Preserving PyMuPDF/pdfplumber columns, links, tables & OCR)
-    context_parsed_payload = parse_and_embed_resume(
-        raw_text if not file_contents else resume_text.strip(),
-        filename=file.filename if file and file.filename else "resume.txt",
-        file_bytes=file_contents,
+    # 1. Context-Aware Parsing reusing single layout extraction & skipping redundant chunk embeddings
+    context_parsed_payload = await anyio.to_thread.run_sync(
+        lambda: parse_and_embed_resume(
+            resume_text.strip() if pre_layout is not None else raw_text,
+            filename=file.filename if file and file.filename else "resume.txt",
+            pre_extracted_layout=pre_layout,
+            compute_embeddings=False,
+        )
     )
 
     # 2. Separate Multi-Signal Resume Classification & Validation
@@ -1561,7 +1572,8 @@ async def analyze_resume(
     word_count = len(words)
 
     feedback = []
-    company_skill_list = parse_company_skills(company_skills)
+    skills_str = company_skills or target_skills
+    company_skill_list = parse_company_skills(skills_str)
 
     if not is_valid_resume or not is_complete_resume:
         return AnalysisResult(
@@ -1656,7 +1668,7 @@ async def analyze_resume(
         lambda: build_job_recommendations(
             raw_text,
             domain_name,
-            company_skills,
+            skills_str,
             education=context_parsed_payload.get("education"),
             projects=context_parsed_payload.get("projects"),
             experience=context_parsed_payload.get("experience"),
@@ -1751,7 +1763,9 @@ async def app1_parse_autofill_resume(
     if target:
         filename = target.filename or "resume.pdf"
         content_bytes = await target.read()
-    parsed_res = parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    parsed_res = await anyio.to_thread.run_sync(
+        lambda: parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    )
     if parsed_res.get("allow_autofill") and parsed_res.get("chunks"):
         try:
             await anyio.to_thread.run_sync(
@@ -2165,22 +2179,18 @@ async def rag_search(q: str = "", prompt: str = "", k: int = 5, category: str = 
     return {"success": True, "query": query_low, "count": len(scored[:effective_k]), "results": scored[:effective_k]}
 
 
-@app.post("/api/rag/analyze")
 async def rag_analyze(
     resume_text: Optional[str] = Form(None),
     company_skills: Optional[str] = Form(None),
     target_skills: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None)
 ):
-    text = (resume_text or "").strip()
-    if file:
-        file_bytes = await file.read()
-        extracted = extract_text_from_file(file_bytes, file.filename or "resume.txt")
-        if extracted:
-            text = (extracted + "\n" + text).strip()
-
-    skills_str = company_skills or target_skills or ""
-    return await analyze_resume(file=file, resume_text=text, company_skills=skills_str)
+    return await analyze_resume(
+        file=file,
+        resume_text=resume_text or "",
+        company_skills=company_skills or "",
+        target_skills=target_skills or "",
+    )
 
 
 if __name__ == "__main__":

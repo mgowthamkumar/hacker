@@ -7,8 +7,6 @@ import anyio
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import FAISS
 
 from autohire_chroma import (
     COLLECTION_RAG_BGE,
@@ -38,16 +36,18 @@ raw_documents = [
     "Profile pictures must be uploaded in PNG or JPEG format under 2MB.",
 ]
 
-text_splitter = RecursiveCharacterTextSplitter(chunk_size=100, chunk_overlap=20)
-docs = text_splitter.create_documents(raw_documents)
-
-_legacy_faiss_db: Optional[FAISS] = None
+_legacy_faiss_db = None
 
 
-def get_legacy_faiss_db() -> FAISS:
+def get_legacy_faiss_db():
     """Lazy legacy MiniLM FAISS index preserved strictly for fallback/rollback."""
     global _legacy_faiss_db
     if _legacy_faiss_db is None:
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+        from langchain_community.vectorstores import FAISS
+
+        splitter = RecursiveCharacterTextSplitter(chunk_size=100, chunk_overlap=20)
+        docs = splitter.create_documents(raw_documents)
         _legacy_faiss_db = FAISS.from_documents(docs, SharedMiniLMEmbeddings())
     return _legacy_faiss_db
 
@@ -55,7 +55,7 @@ def get_legacy_faiss_db() -> FAISS:
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     """Initialize shared embedding model once per process without re-running migration on restart."""
-    preload = os.getenv("AUTOHIRE_PRELOAD_MODEL", "true").lower() in {"1", "true", "yes"}
+    preload = os.getenv("AUTOHIRE_PRELOAD_MODEL", "false").lower() in {"1", "true", "yes"}
     if preload:
         backend = get_active_vector_backend()
         try:

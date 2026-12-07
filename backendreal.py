@@ -6,8 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pathlib import Path
 import anyio
+from urllib.parse import quote
 import os
-import requests
 import re
 
 from autohire_chroma import (
@@ -64,19 +64,16 @@ def _bootstrap_persistent_storage() -> None:
                 shutil.copytree(seed_chroma, target_chroma, dirs_exist_ok=True)
                 logger.info("Seeded persistent ChromaDB volume from %s to %s", seed_chroma, target_chroma)
             else:
-                from migrate_chroma_bge import run_migration
-
-                run_migration(persist_dir=target_chroma, switch_to_bge=True)
-                logger.info("Bootstrapped persistent ChromaDB via migration at %s", target_chroma)
+                logger.info("ChromaDB volume at %s has no migration_state.json yet; automatic cold re-embedding skipped to keep RAM bounded.", target_chroma)
     except Exception as exc:
         logger.warning("Persistent storage bootstrap warning: %s", exc)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize persistent storage once and load single shared embedding model per process."""
+    """Initialize persistent storage once and load single shared embedding model lazily or per env."""
     await anyio.to_thread.run_sync(_bootstrap_persistent_storage)
-    preload = os.getenv("AUTOHIRE_PRELOAD_MODEL", "true").lower() in {"1", "true", "yes"}
+    preload = os.getenv("AUTOHIRE_PRELOAD_MODEL", "false").lower() in {"1", "true", "yes"}
     if preload:
         backend = get_active_vector_backend()
         try:
@@ -261,7 +258,7 @@ def resolve_signin_link(company_name: str, redirect_url: str = "") -> str:
             return portal
     if redirect_url and redirect_url != "#":
         return redirect_url
-    return f"https://www.google.com/search?q={requests.utils.quote(company_name + ' career sign in portal')}"
+    return f"https://www.google.com/search?q={quote(company_name + ' career sign in portal')}"
 
 
 @app.get("/health")
@@ -668,9 +665,6 @@ from typing import List, Dict, Any, Tuple, Optional
 from fastapi import UploadFile, File, Form, HTTPException
 from resume_profile_utils import parse_and_embed_resume, resolve_profile_identity
 
-# In-memory Vector Database Store for RAG Document Embeddings
-RESUME_VECTOR_STORE: List[Dict[str, Any]] = []
-
 
 def _load_persisted_users() -> List[Dict[str, Any]]:
     if not USERS_JSON_PATH.exists():
@@ -747,20 +741,12 @@ async def backendreal_parse_autofill_resume(
         except Exception as e:
             print("[PARSE-AUTOFILL ERROR]:", e)
 
-    result = parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    result = await anyio.to_thread.run_sync(
+        lambda: parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    )
 
-    # Ingest chunks into server vector store & persistent ChromaDB only for valid resume/CV documents
-    dim = (result.get("telemetry") or {}).get("vector_dimension") or (BGE_DIMENSION if get_active_vector_backend() == "bge" else MINILM_DIMENSION)
+    # Ingest chunks into persistent ChromaDB only for valid resume/CV documents (avoid unbounded in-memory cache)
     if result.get("allow_autofill") and result.get("chunks"):
-        for chunk in result["chunks"]:
-            RESUME_VECTOR_STORE.append({
-                "chunk_id": chunk.get("chunk_id"),
-                "content": chunk.get("content"),
-                "filename": filename,
-                "candidate": result.get("data", {}).get("fullName") or "Candidate",
-                "email": result.get("data", {}).get("emailAddress", ""),
-                "dimension": dim
-            })
         try:
             await anyio.to_thread.run_sync(
                 lambda: index_resume_chunks_to_chroma(
@@ -1040,7 +1026,9 @@ async def backendreal_analyze_resume(
     if file:
         try:
             content_bytes = await file.read()
-            layout_info = extract_document_with_layout(content_bytes, filename=file.filename or "resume.pdf")
+            layout_info = await anyio.to_thread.run_sync(
+                lambda: extract_document_with_layout(content_bytes, filename=file.filename or "resume.pdf")
+            )
             if layout_info and layout_info.get("text"):
                 text = (layout_info["text"] + "\n" + text).strip()
         except Exception as e:
@@ -1160,7 +1148,11 @@ async def backendreal_analyze_resume(
     parsed_ctx = None
     if is_valid_resume:
         try:
-            parsed_ctx = parse_resume_context_aware(text)
+            from context_resume_parser.parser import ContextAwareResumeParser
+
+            parsed_ctx = await anyio.to_thread.run_sync(
+                lambda: ContextAwareResumeParser().parse_text(text, pre_analyzed_doc=doc_struct)
+            )
             detected_skills = sorted({sk.name.lower() for sk in parsed_ctx.skills if getattr(sk, "name", "")})
             curriculum_alignment = await anyio.to_thread.run_sync(
                 lambda: curriculum_engine.match_resume_to_curriculum(text, detected_skills)
@@ -1359,7 +1351,9 @@ async def unified_audit_custom_course(
     if file:
         try:
             contents = await file.read()
-            layout_info = extract_document_with_layout(contents, filename=file.filename or "resume.pdf")
+            layout_info = await anyio.to_thread.run_sync(
+                lambda: extract_document_with_layout(contents, filename=file.filename or "resume.pdf")
+            )
             extracted = (layout_info or {}).get("text") or ""
             if extracted:
                 raw_text = (extracted + "\n" + raw_text).strip()

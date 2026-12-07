@@ -29,11 +29,6 @@ from autohire_embeddings import (
     get_minilm_model,
 )
 
-# LangChain & Vector Store Imports (kept for rollback FAISS compatibility)
-from langchain_core.documents import Document
-from langchain_community.vectorstores import FAISS
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-
 logger = logging.getLogger("autohire.app")
 
 
@@ -95,14 +90,17 @@ initial_profiles = [
     "Candidate System Initialized. System supports profile retrieval for jobs, internships, and hackathons."
 ]
 
-text_splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=30)
-_legacy_vector_db: Optional[FAISS] = None
+_legacy_vector_db = None
 
 
-def _get_legacy_faiss() -> FAISS:
+def _get_legacy_faiss():
     """Lazy MiniLM FAISS fallback store kept strictly for rollback compatibility."""
     global _legacy_vector_db
     if _legacy_vector_db is None:
+        from langchain_community.vectorstores import FAISS
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+        text_splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=30)
         initial_docs = text_splitter.create_documents(initial_profiles)
         _legacy_vector_db = FAISS.from_documents(initial_docs, SharedMiniLMEmbeddings())
     return _legacy_vector_db
@@ -138,7 +136,9 @@ async def app_parse_autofill_resume(
         except Exception as e:
             print("[APP PARSE ERROR]:", e)
 
-    return parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    return await anyio.to_thread.run_sync(
+        lambda: parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
+    )
 
 
 # ---------------------------------------------------------
@@ -173,7 +173,9 @@ async def submit_registration(
         if resumeFile:
             resume_info = f"Uploaded resume file named '{resumeFile.filename}'"
             contents = await resumeFile.read()
-            resume_text, _ = extract_text_and_tables_from_bytes(contents, filename=resumeFile.filename or "resume.pdf")
+            resume_text, _ = await anyio.to_thread.run_sync(
+                lambda: extract_text_and_tables_from_bytes(contents, filename=resumeFile.filename or "resume.pdf")
+            )
 
         resolved_full_name, resolved_dob = resolve_profile_identity(resume_text, fullName, dob)
         detected_name = resolved_full_name
@@ -194,7 +196,10 @@ async def submit_registration(
             f"Resume Status: {resume_info}\n"
         )
 
-        # 3. Create document and split into vector chunks
+        # 3. Split profile text into non-secret searchable vector chunks
+        from langchain_core.documents import Document
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
         doc = Document(
             page_content=profile_text,
             metadata={
@@ -205,7 +210,7 @@ async def submit_registration(
             }
         )
         
-        chunks = text_splitter.split_documents([doc])
+        chunks = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=30).split_documents([doc])
 
         # 4. Ingest searchable non-secret chunks into persistent ChromaDB (off event loop)
         chunk_dicts = [

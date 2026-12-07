@@ -124,9 +124,10 @@ class ContextAwareResumeParser:
         column_count: int = 1,
         page_count: int = 1,
         extraction_method: str = "text",
+        pre_analyzed_doc: Optional[DocumentStructure] = None,
     ) -> StructuredResumeParseResult:
-        # Stage 1: Document Understanding & Segmentation
-        doc = analyze_document_structure(
+        # Stage 1: Document Understanding & Segmentation (reuse pre-analyzed structure when provided)
+        doc = pre_analyzed_doc if pre_analyzed_doc is not None else analyze_document_structure(
             raw_text or "",
             filename=filename,
             line_meta=line_meta,

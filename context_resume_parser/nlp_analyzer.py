@@ -1,5 +1,7 @@
 """Stage 2: NLP entity detection, role ownership disambiguation, and section extraction."""
 
+import importlib.util
+import os
 import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -109,8 +111,12 @@ JOB_TITLE_TERMS = (
 
 @lru_cache(maxsize=1)
 def get_spacy_nlp():
-    """Load spaCy English model if installed; return None gracefully if unavailable."""
+    """Load spaCy English model only when explicitly enabled and installed (saves ~64 MB RSS)."""
+    if os.getenv("AUTOHIRE_ENABLE_SPACY", "false").lower() not in {"1", "true", "yes"}:
+        return None
     try:
+        if importlib.util.find_spec("en_core_web_sm") is None:
+            return None
         import spacy
 
         return spacy.load("en_core_web_sm")
