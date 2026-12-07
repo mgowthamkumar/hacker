@@ -1,14 +1,24 @@
 from contextlib import asynccontextmanager
+import hashlib
+import json
 import logging
+import random
+import secrets
 import shutil
+import time
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import FastAPI, Request, HTTPException, Form, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pathlib import Path
 import anyio
 from urllib.parse import quote
 import os
 import re
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from autohire_chroma import (
     _resolve_dir,
@@ -19,23 +29,80 @@ from autohire_chroma import (
     retrieve_rag_context,
     write_json_atomic,
 )
+from autohire_qdrant import get_qdrant_health, is_qdrant_configured
+from autohire_vector_common import get_active_vector_store
 from autohire_embeddings import (
     BGE_DIMENSION,
     BGE_MODEL_NAME,
     MINILM_DIMENSION,
     MINILM_MODEL_NAME,
+    get_active_bge_dimension,
+    get_active_bge_model_name,
     get_bge_model,
     get_embedding_readiness,
     get_minilm_model,
 )
 from context_resume_parser.parser import parse_resume_context_aware
 from course_curriculum_engine import curriculum_engine
+from database import (
+    check_database_health,
+    get_db_backend_mode,
+    is_database_configured,
+    sanitize_db_error,
+    session_scope,
+)
+from repositories import (
+    AnalysisRepository,
+    ApplicationRepository,
+    ResumeRepository,
+    UserRepository,
+)
+from autohire_redis import (
+    RedisUnavailableError,
+    cache_get_json,
+    cache_set_json,
+    cache_ttl_for,
+    check_rate_limit,
+    check_redis_health,
+    create_otp_challenge,
+    create_session_token,
+    get_session_data,
+    hash_identity,
+    invalidate_cache_namespace,
+    make_cache_key,
+    rate_limit_config_for_path,
+    reset_redis_client,
+    revoke_session_token,
+    verify_otp_challenge,
+)
 
 logger = logging.getLogger("autohire.backendreal")
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("AUTOHIRE_DATA_DIR") or str(BASE_DIR)).resolve()
 USERS_JSON_PATH = Path(os.getenv("AUTOHIRE_USERS_FILE") or str(DATA_DIR / "users.json")).resolve()
 APPLICATIONS_JSON_PATH = Path(os.getenv("AUTOHIRE_APPLICATIONS_FILE") or str(DATA_DIR / "applications.json")).resolve()
+_DEFAULT_USERS_JSON_PATH = USERS_JSON_PATH
+_DEFAULT_APPLICATIONS_JSON_PATH = APPLICATIONS_JSON_PATH
+
+
+def _use_sql_db() -> bool:
+    """Use Supabase PostgreSQL via SQLAlchemy unless rolled back to JSON or isolated by unit tests."""
+    import tempfile
+
+    mode = get_db_backend_mode()
+    if mode == "json":
+        return False
+    if mode == "postgres":
+        return True
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    in_temp_dir = temp_root == DATA_DIR or temp_root in DATA_DIR.parents
+    test_isolated = (
+        USERS_JSON_PATH != _DEFAULT_USERS_JSON_PATH
+        or APPLICATIONS_JSON_PATH != _DEFAULT_APPLICATIONS_JSON_PATH
+    )
+    if in_temp_dir or (test_isolated and not os.getenv("AUTOHIRE_DATA_DIR")):
+        return False
+    return is_database_configured()
 
 
 def _bootstrap_persistent_storage() -> None:
@@ -83,10 +150,118 @@ async def lifespan(_app: FastAPI):
                 await anyio.to_thread.run_sync(get_minilm_model)
         except Exception as exc:
             logger.error("Startup embedding warmup failed (continuing lazy): %s", exc)
-    yield
+    try:
+        yield
+    finally:
+        await anyio.to_thread.run_sync(reset_redis_client)
 
 
 app = FastAPI(title="AutoHire AI Unified Production Backend", lifespan=lifespan)
+
+
+def _client_ip_from_request(request: Request) -> str:
+    forwarded = (request.headers.get("x-forwarded-for") or "").strip()
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    client = getattr(request, "client", None)
+    return str(getattr(client, "host", "") or "unknown")
+
+
+def _vector_cache_signature() -> Tuple[Any, ...]:
+    return (
+        get_active_vector_store(),
+        get_active_vector_backend(),
+        get_active_bge_model_name(),
+        get_active_bge_dimension(),
+        (os.getenv("QDRANT_URL") or "").strip(),
+        str(_resolve_dir()),
+        (os.getenv("AUTOHIRE_RAG_MIN_SIMILARITY") or "").strip(),
+        (os.getenv("AUTOHIRE_JOB_MIN_SIMILARITY") or "").strip(),
+    )
+
+
+def _extract_session_token(request: Request) -> str:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    header_tok = (request.headers.get("x-session-token") or "").strip()
+    if header_tok:
+        return header_tok
+    return str(request.cookies.get("autohire_session") or "").strip()
+
+
+def _send_otp_email_sync(recipient_email: str, otp_code: str) -> Tuple[bool, str]:
+    """Deliver 6-digit OTP email via stdlib smtplib when SMTP_USER and SMTP_PASS are configured."""
+    import smtplib
+    from email.message import EmailMessage
+
+    smtp_user = (os.getenv("SMTP_USER") or os.getenv("SMTP_USERNAME") or os.getenv("EMAIL_USER") or "").strip()
+    smtp_pass = (os.getenv("SMTP_PASS") or os.getenv("SMTP_PASSWORD") or os.getenv("EMAIL_PASS") or "").replace(" ", "").strip()
+    if not smtp_user or not smtp_pass:
+        return False, "SMTP credentials not configured"
+
+    smtp_host = (os.getenv("SMTP_HOST") or "smtp.gmail.com").strip()
+    smtp_port = int(os.getenv("SMTP_PORT") or 465)
+    smtp_from = (os.getenv("SMTP_FROM") or smtp_user).strip()
+
+    msg = EmailMessage()
+    msg["Subject"] = f"AutoHire AI Verification Code: {otp_code}"
+    msg["From"] = smtp_from
+    msg["To"] = recipient_email
+    msg.set_content(
+        f"Your AutoHire AI verification code is {otp_code}.\n"
+        "This code expires in 5 minutes and can only be used once.\n"
+        "If you did not request this login, please ignore this email."
+    )
+
+    try:
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+                server.starttls()
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+        return True, "sent"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+@app.middleware("http")
+async def redis_rate_limit_middleware(request: Request, call_next):
+    cfg = rate_limit_config_for_path(request.url.path, request.method)
+    if cfg is None:
+        return await call_next(request)
+
+    scope, limit, window_sec = cfg
+    client_ip = _client_ip_from_request(request)
+    rl = await anyio.to_thread.run_sync(check_rate_limit, scope, client_ip, limit, window_sec)
+    headers = {
+        "X-RateLimit-Limit": str(rl["limit"]),
+        "X-RateLimit-Remaining": str(rl["remaining"]),
+        "X-RateLimit-Mode": str(rl["mode"]),
+    }
+    if not rl["allowed"]:
+        headers["Retry-After"] = str(rl["retry_after"])
+        return JSONResponse(
+            status_code=429,
+            content={
+                "success": False,
+                "detail": "Rate limit exceeded. Please wait before retrying.",
+                "retry_after": rl["retry_after"],
+                "scope": scope,
+            },
+            headers=headers,
+        )
+
+    response = await call_next(request)
+    for hk, hv in headers.items():
+        response.headers[hk] = hv
+    return response
 
 # Allow your HTML file to communicate with this Python server
 app.add_middleware(
@@ -202,11 +377,37 @@ def get_company_links():
 
 @app.post("/api/track_apply")
 async def track_apply(request: Request):
-    """Receive application tracking events from the frontend and persist them to applications.json"""
+    """Receive application tracking events from the frontend and persist them to PostgreSQL or applications.json"""
     try:
         payload = await request.json()
     except Exception:
         return {"status": "error", "message": "invalid json"}
+
+    if _use_sql_db():
+        try:
+            def _save_event():
+                with session_scope() as db:
+                    ev = ApplicationRepository.record_track_apply(
+                        db,
+                        company=str(payload.get("company") or ""),
+                        title=str(payload.get("title") or ""),
+                        apply_link=str(payload.get("apply_link") or ""),
+                        email=str(payload.get("email") or ""),
+                    )
+                    return {
+                        "id": ev.id,
+                        "company": ev.company,
+                        "title": ev.title,
+                        "apply_link": ev.apply_link,
+                        "timestamp": ev.recorded_at.timestamp() if ev.recorded_at else time.time(),
+                    }
+
+            entry = await anyio.to_thread.run_sync(_save_event)
+            await anyio.to_thread.run_sync(invalidate_cache_namespace, "applications")
+            return {"status": "ok", "entry": entry}
+        except Exception as exc:
+            logger.error("Failed to record apply tracking event in PostgreSQL: %s", sanitize_db_error(exc))
+            return {"status": "error", "message": sanitize_db_error(exc)}
 
     out_file = APPLICATIONS_JSON_PATH
     try:
@@ -224,6 +425,7 @@ async def track_apply(request: Request):
         }
         existing.append(entry)
         write_json_atomic(out_file, existing)
+        await anyio.to_thread.run_sync(invalidate_cache_namespace, "applications")
         return {"status": "ok", "entry": entry}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -263,20 +465,100 @@ def resolve_signin_link(company_name: str, redirect_url: str = "") -> str:
 
 @app.get("/health")
 async def backendreal_health():
+    vector_store = get_active_vector_store()
     backend = get_active_vector_backend()
     readiness = get_embedding_readiness()
     model_ready = readiness["primary_loaded"] if backend == "bge" else readiness["legacy_loaded"]
+    qdrant_status = get_qdrant_health() if vector_store == "qdrant" else {"configured": is_qdrant_configured(), "active": False}
+    db_enabled = _use_sql_db()
+    db_status = (
+        await anyio.to_thread.run_sync(check_database_health)
+        if db_enabled
+        else {
+            "mode": get_db_backend_mode(),
+            "configured": is_database_configured(),
+            "connected": False,
+            "active": False,
+        }
+    )
+    redis_status = await anyio.to_thread.run_sync(check_redis_health)
+    if db_enabled and db_status.get("connected"):
+        def _count_db_users() -> int:
+            with session_scope() as db:
+                return UserRepository.count_users(db)
+
+        try:
+            users_count = await anyio.to_thread.run_sync(_count_db_users)
+        except Exception:
+            users_count = len(_load_persisted_users())
+    else:
+        users_count = len(_load_persisted_users())
+
     return {
         "status": "healthy",
+        "vector_store": vector_store,
         "active_vector_backend": backend,
-        "embedding_model": BGE_MODEL_NAME if backend == "bge" else MINILM_MODEL_NAME,
-        "embedding_dimension": BGE_DIMENSION if backend == "bge" else MINILM_DIMENSION,
+        "embedding_model": get_active_bge_model_name() if backend == "bge" else MINILM_MODEL_NAME,
+        "embedding_dimension": get_active_bge_dimension() if backend == "bge" else MINILM_DIMENSION,
         "model_ready": model_ready,
         "data_dir": str(DATA_DIR),
-        "users_count": len(_load_persisted_users()),
+        "users_count": users_count,
         "readiness": readiness,
+        "database": db_status,
+        "redis": redis_status,
+        "qdrant": qdrant_status,
         "chroma": get_chroma_health(),
     }
+
+
+@app.get("/health/redis")
+async def redis_diagnostic_health(request: Request, token: Optional[str] = None):
+    """Sanitized Upstash Redis TLS connectivity check (never exposes credentials or tokens)."""
+    expected_token = (os.getenv("AUTOHIRE_DIAGNOSTICS_TOKEN") or "").strip()
+    if expected_token:
+        supplied = (request.headers.get("X-Diagnostics-Token") or token or "").strip()
+        if supplied != expected_token:
+            raise HTTPException(status_code=403, detail="Diagnostics token missing or invalid.")
+
+    health = await anyio.to_thread.run_sync(check_redis_health)
+    status_ok = bool(health.get("connected"))
+    return JSONResponse(
+        status_code=200 if status_ok else 503,
+        content={"status": "ok" if status_ok else "unavailable", "redis": health},
+    )
+
+
+@app.get("/health/db")
+async def database_diagnostic_health(request: Request, token: Optional[str] = None):
+    """Sanitized PostgreSQL connectivity diagnostic endpoint (never exposes credentials or DSNs)."""
+    expected_token = (os.getenv("AUTOHIRE_DIAGNOSTICS_TOKEN") or "").strip()
+    if expected_token:
+        supplied = (request.headers.get("X-Diagnostics-Token") or token or "").strip()
+        if supplied != expected_token:
+            raise HTTPException(status_code=403, detail="Diagnostics token missing or invalid.")
+
+    health = await anyio.to_thread.run_sync(check_database_health)
+    counts = None
+    if health.get("connected"):
+        def _fetch_counts() -> Dict[str, int]:
+            with session_scope() as db:
+                return {
+                    "users": UserRepository.count_users(db),
+                    "resumes": ResumeRepository.count_resumes(db),
+                    "analysis_history": AnalysisRepository.count_analyses(db),
+                }
+
+        try:
+            counts = await anyio.to_thread.run_sync(_fetch_counts)
+        except Exception as exc:
+            health["table_check_warning"] = sanitize_db_error(exc)
+
+    payload = {
+        "status": "ok" if health.get("connected") else "unavailable",
+        "database": health,
+        "table_counts": counts,
+    }
+    return JSONResponse(status_code=200 if health.get("connected") else 503, content=payload)
 
 
 @app.get("/")
@@ -288,8 +570,14 @@ def get_all_opportunities_response(prompt: str = "", q: str = "", category: str 
     user_query = (prompt or q or "").lower().strip()
     cat_query = (category or "all").lower().strip()
 
-    all_jobs = []
     json_path = BASE_DIR / "aggregated_opportunities.json"
+    json_mtime = int(json_path.stat().st_mtime) if json_path.exists() else 0
+    jobs_cache_key = make_cache_key("all_opps", user_query, cat_query, int(page), int(limit), json_mtime)
+    cached_opps = cache_get_json("jobs", jobs_cache_key)
+    if isinstance(cached_opps, dict):
+        return cached_opps
+
+    all_jobs = []
     if os.path.exists(json_path):
         try:
             import json
@@ -365,7 +653,7 @@ def get_all_opportunities_response(prompt: str = "", q: str = "", category: str 
     start_idx = (page - 1) * limit
     paginated = filtered[start_idx:start_idx + limit]
 
-    return {
+    payload_opps = {
         "success": True,
         "total": total,
         "page": page,
@@ -376,6 +664,8 @@ def get_all_opportunities_response(prompt: str = "", q: str = "", category: str 
         "jobs": paginated,
         "items": paginated
     }
+    cache_set_json("jobs", jobs_cache_key, payload_opps, cache_ttl_for("jobs"))
+    return payload_opps
 
 @app.get("/api/jobs")
 def get_live_jobs(prompt: str = "", q: str = "", category: str = "all", page: int = 1, limit: int = 12):
@@ -457,6 +747,10 @@ def get_backendreal_study_pack_pdf(topic: str = "Data Structures & Algorithms Ma
 async def backendreal_rag_query(q: str = "", prompt: str = "", category: str = "all", top_k: int = 5):
     query = (prompt or q or "Which jobs match my skills?").strip()
     effective_k = max(1, min(15, int(top_k or 5)))
+    cache_key = make_cache_key("rag_query", query, category, effective_k, _vector_cache_signature())
+    cached_rag = await anyio.to_thread.run_sync(cache_get_json, "rag", cache_key)
+    if isinstance(cached_rag, dict):
+        return cached_rag
 
     try:
         rag_res = await anyio.to_thread.run_sync(
@@ -480,7 +774,7 @@ async def backendreal_rag_query(q: str = "", prompt: str = "", category: str = "
                 for m in matches
             ]
             context_str = "\n".join([f"- {m['topic']}: {m['content']}" for m in top_matches])
-            return {
+            payload = {
                 "success": True,
                 "query": query,
                 "category": category,
@@ -492,6 +786,8 @@ async def backendreal_rag_query(q: str = "", prompt: str = "", category: str = "
                 "embedding_model": rag_res["embedding_model"],
                 "embedding_dimension": rag_res["embedding_dimension"],
             }
+            await anyio.to_thread.run_sync(cache_set_json, "rag", cache_key, payload, cache_ttl_for("rag"))
+            return payload
     except Exception as exc:
         print("[BACKENDREAL RAG CHROMA FALLBACK]:", exc)
 
@@ -562,6 +858,12 @@ async def real_search_opportunities(q: str = "", prompt: str = "", category: str
     cat_query = (category or "all").lower().strip()
 
     if user_query:
+        opp_cache_key = make_cache_key(
+            "opp_search", user_query.lower(), cat_query, int(page), int(limit), _vector_cache_signature()
+        )
+        cached_opp = await anyio.to_thread.run_sync(cache_get_json, "jobs", opp_cache_key)
+        if isinstance(cached_opp, dict):
+            return cached_opp
         try:
             sem = await anyio.to_thread.run_sync(
                 lambda: retrieve_rag_context(
@@ -595,7 +897,7 @@ async def real_search_opportunities(q: str = "", prompt: str = "", category: str
                 total_pages = max(1, (total + limit - 1) // limit)
                 start_idx = (page - 1) * limit
                 paginated = semantic_jobs[start_idx:start_idx + limit]
-                return {
+                payload = {
                     "success": True,
                     "total": total,
                     "page": page,
@@ -607,6 +909,8 @@ async def real_search_opportunities(q: str = "", prompt: str = "", category: str
                     "embedding_model": sem["embedding_model"],
                     "embedding_dimension": sem["embedding_dimension"],
                 }
+                await anyio.to_thread.run_sync(cache_set_json, "jobs", opp_cache_key, payload, cache_ttl_for("jobs"))
+                return payload
         except Exception as exc:
             print("[OPPORTUNITY SEMANTIC FALLBACK]:", exc)
 
@@ -631,8 +935,17 @@ def real_apply_opportunity(payload: RealApplicationRequest):
         "status": "Submitted",
         "created_at": datetime.now().isoformat()
     }
-    real_in_memory_applications.insert(0, record)
+    if _use_sql_db():
+        try:
+            with session_scope() as db:
+                record = ApplicationRepository.create_application(db, record)
+        except Exception as exc:
+            logger.error("PostgreSQL application insert failed: %s", sanitize_db_error(exc))
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable while saving application.")
+    else:
+        real_in_memory_applications.insert(0, record)
 
+    invalidate_cache_namespace("applications")
     return {
         "success": True,
         "message": f"Application submitted successfully via AutoHire! ({record['mode']})",
@@ -642,6 +955,21 @@ def real_apply_opportunity(payload: RealApplicationRequest):
 
 @app.get("/api/applications/status")
 def real_application_status(email: str = ""):
+    apps_key = make_cache_key("apps_status", hash_identity(email) if email else "all", "sql" if _use_sql_db() else "mem", len(real_in_memory_applications))
+    if _use_sql_db():
+        cached_apps = cache_get_json("applications", apps_key)
+        if isinstance(cached_apps, dict):
+            return cached_apps
+        try:
+            with session_scope() as db:
+                apps = ApplicationRepository.list_applications(db, email=email)
+            payload = {"success": True, "total": len(apps), "applications": apps}
+            cache_set_json("applications", apps_key, payload, cache_ttl_for("dashboard"))
+            return payload
+        except Exception as exc:
+            logger.error("PostgreSQL application listing failed: %s", sanitize_db_error(exc))
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable while fetching applications.")
+
     apps = real_in_memory_applications
     if email:
         apps = [a for a in apps if a["candidate_email"].lower() == email.lower()]
@@ -745,7 +1073,7 @@ async def backendreal_parse_autofill_resume(
         lambda: parse_and_embed_resume(text, filename=filename, file_bytes=content_bytes)
     )
 
-    # Ingest chunks into persistent ChromaDB only for valid resume/CV documents (avoid unbounded in-memory cache)
+    # Ingest chunks into persistent vector DB only for valid resume/CV documents (avoid unbounded in-memory cache)
     if result.get("allow_autofill") and result.get("chunks"):
         try:
             await anyio.to_thread.run_sync(
@@ -761,6 +1089,36 @@ async def backendreal_parse_autofill_resume(
         except Exception as idx_err:
             print("[CHROMA RESUME INDEX WARNING]:", idx_err)
 
+    # Persist structured resume metadata cleanly into PostgreSQL without storing credentials
+    if result.get("allow_autofill") and _use_sql_db():
+        try:
+            text_seed = (result.get("extracted_text") or text or filename or "").encode("utf-8", errors="ignore")
+            content_digest = hashlib.sha256(text_seed).hexdigest()
+            telem = result.get("telemetry") or {}
+
+            def _persist_resume_meta() -> int:
+                with session_scope() as db:
+                    rec = ResumeRepository.save_resume_metadata(
+                        db,
+                        content_hash=content_digest,
+                        filename=filename,
+                        email=(result.get("data") or {}).get("emailAddress", ""),
+                        document_type=str(result.get("document_type") or "resume"),
+                        extraction_method=str(telem.get("extraction_method") or "text"),
+                        detected_domain=str((result.get("data") or {}).get("preferredDomain") or ""),
+                        parsed_profile=result.get("data") or {},
+                        skills=[s.get("name", "") for s in (result.get("skills") or []) if s.get("name")],
+                        chunk_count=len(result.get("chunks") or []),
+                        vector_collection=str(telem.get("collection") or ""),
+                    )
+                    return rec.id
+
+            resume_db_id = await anyio.to_thread.run_sync(_persist_resume_meta)
+            if isinstance(result.get("telemetry"), dict):
+                result["telemetry"]["resume_record_id"] = resume_db_id
+        except Exception as db_err:
+            logger.warning("PostgreSQL resume metadata warning: %s", sanitize_db_error(db_err))
+
     return result
 
 @app.get("/api/auth/profiles")
@@ -769,6 +1127,22 @@ def get_stored_profiles():
     """
     Returns stored candidate profiles formatted for Google Sign-In style profile selection.
     """
+    profiles_key = make_cache_key("profiles_list", "sql" if _use_sql_db() else str(USERS_JSON_PATH))
+    cached_profiles = cache_get_json("profiles", profiles_key)
+    if isinstance(cached_profiles, dict):
+        return cached_profiles
+
+    if _use_sql_db():
+        try:
+            with session_scope() as db:
+                profiles = UserRepository.list_public_profiles(db)
+            payload = {"success": True, "total": len(profiles), "profiles": profiles}
+            cache_set_json("profiles", profiles_key, payload, cache_ttl_for("dashboard"))
+            return payload
+        except Exception as exc:
+            logger.error("PostgreSQL profiles query failed: %s", sanitize_db_error(exc))
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable while listing profiles.")
+
     users = _load_persisted_users()
     profiles = []
     for u in users:
@@ -843,72 +1217,138 @@ async def register_candidate_profile(request: Request):
     if not email:
         raise HTTPException(status_code=400, detail="Email address is required.")
 
-    users = _load_persisted_users()
-    existing_idx = next((i for i, u in enumerate(users) if (u.get("email") or "").lower() == email), -1)
-    existing_user = users[existing_idx] if existing_idx >= 0 else {}
-    existing_profile = existing_user.get("profile") or {}
+    if _use_sql_db():
+        try:
+            salt, p_hash = _hash_permanent_password(password) if password else ("", "")
 
-    def _pick(new_val, prev_val, default=""):
-        if new_val is not None and str(new_val).strip() != "":
-            return new_val
-        if prev_val is not None and str(prev_val).strip() != "":
-            return prev_val
-        return default
+            def _upsert_sql_user():
+                with session_scope() as db:
+                    existing_row = UserRepository.get_by_email(db, email)
+                    existing_user_dict = existing_row.to_legacy_dict(include_auth_secrets=True) if existing_row else {}
+                    existing_profile_dict = existing_user_dict.get("profile") or {}
 
-    salt, p_hash = ("", "")
-    if password:
-        salt, p_hash = _hash_permanent_password(password)
+                    def _pick_sql(new_val, prev_val, default=""):
+                        if new_val is not None and str(new_val).strip() != "":
+                            return new_val
+                        if prev_val is not None and str(prev_val).strip() != "":
+                            return prev_val
+                        return default
 
-    merged_projects = projects if projects else (existing_profile.get("projects") or existing_user.get("projects") or [])
-    profile_obj = {
-        **existing_profile,
-        "fullName": _pick(full_name if full_name != "Candidate" else "", existing_profile.get("fullName"), "Candidate"),
-        "emailAddress": email,
-        "mobileNumber": _pick(mobile, existing_profile.get("mobileNumber"), ""),
-        "dob": _pick(dob, existing_profile.get("dob"), ""),
-        "location": _pick(location, existing_profile.get("location"), ""),
-        "userType": _pick(data.get("userType"), existing_profile.get("userType"), "student"),
-        "experienceLevel": _pick(data.get("experienceLevel"), existing_profile.get("experienceLevel"), "fresher"),
-        "preferredDomain": _pick(data.get("preferredDomain"), existing_profile.get("preferredDomain"), "ai"),
-        "skills": _pick(skills, existing_profile.get("skills"), ""),
-        "certificationDetails": _pick(certification_details, existing_profile.get("certificationDetails"), ""),
-        "leetcodeProfile": _pick(leetcode_profile, existing_profile.get("leetcodeProfile"), ""),
-        "githubProfile": _pick(github_profile, existing_profile.get("githubProfile"), ""),
-        "githubUsername": _pick(github_username, existing_profile.get("githubUsername"), ""),
-        "linkedinProfile": _pick(linkedin_profile, existing_profile.get("linkedinProfile"), ""),
-        "linkedinUsername": _pick(linkedin_username, existing_profile.get("linkedinUsername"), ""),
-        "picture": _pick(picture, existing_profile.get("picture"), ""),
-        "projects": merged_projects
-    }
+                    merged_proj = projects if projects else (existing_profile_dict.get("projects") or existing_user_dict.get("projects") or [])
+                    sql_profile = {
+                        **existing_profile_dict,
+                        "fullName": _pick_sql(full_name if full_name != "Candidate" else "", existing_profile_dict.get("fullName"), "Candidate"),
+                        "emailAddress": email,
+                        "mobileNumber": _pick_sql(mobile, existing_profile_dict.get("mobileNumber"), ""),
+                        "dob": _pick_sql(dob, existing_profile_dict.get("dob"), ""),
+                        "location": _pick_sql(location, existing_profile_dict.get("location"), ""),
+                        "userType": _pick_sql(data.get("userType"), existing_profile_dict.get("userType"), "student"),
+                        "experienceLevel": _pick_sql(data.get("experienceLevel"), existing_profile_dict.get("experienceLevel"), "fresher"),
+                        "preferredDomain": _pick_sql(data.get("preferredDomain"), existing_profile_dict.get("preferredDomain"), "ai"),
+                        "skills": _pick_sql(skills, existing_profile_dict.get("skills"), ""),
+                        "certificationDetails": _pick_sql(certification_details, existing_profile_dict.get("certificationDetails"), ""),
+                        "leetcodeProfile": _pick_sql(leetcode_profile, existing_profile_dict.get("leetcodeProfile"), ""),
+                        "githubProfile": _pick_sql(github_profile, existing_profile_dict.get("githubProfile"), ""),
+                        "githubUsername": _pick_sql(github_username, existing_profile_dict.get("githubUsername"), ""),
+                        "linkedinProfile": _pick_sql(linkedin_profile, existing_profile_dict.get("linkedinProfile"), ""),
+                        "linkedinUsername": _pick_sql(linkedin_username, existing_profile_dict.get("linkedinUsername"), ""),
+                        "picture": _pick_sql(picture, existing_profile_dict.get("picture"), ""),
+                        "projects": merged_proj,
+                    }
+                    payload_user = {
+                        "id": existing_user_dict.get("id") or secrets.token_hex(16),
+                        "name": sql_profile["fullName"],
+                        "email": email,
+                        "passwordSalt": salt or existing_user_dict.get("passwordSalt", ""),
+                        "passwordHash": p_hash or existing_user_dict.get("passwordHash", ""),
+                        "picture": sql_profile["picture"],
+                        "location": sql_profile["location"],
+                        "skills": sql_profile["skills"],
+                        "certificationDetails": sql_profile["certificationDetails"],
+                        "leetcodeProfile": sql_profile["leetcodeProfile"],
+                        "githubProfile": sql_profile["githubProfile"],
+                        "githubUsername": sql_profile["githubUsername"],
+                        "linkedinProfile": sql_profile["linkedinProfile"],
+                        "linkedinUsername": sql_profile["linkedinUsername"],
+                        "projects": merged_proj,
+                        "profile": sql_profile,
+                        "isVerified": True,
+                        "emailVerified": True,
+                    }
+                    saved = UserRepository.upsert_user(db, payload_user)
+                    return saved.to_legacy_dict(include_auth_secrets=False), dict(saved.profile_json or {})
 
-    user_obj = {
-        "id": existing_user.get("id") if existing_idx >= 0 else secrets.token_hex(16),
-        "name": profile_obj["fullName"],
-        "email": email,
-        "passwordSalt": salt or existing_user.get("passwordSalt", ""),
-        "passwordHash": p_hash or existing_user.get("passwordHash", ""),
-        "password": password or existing_user.get("password", ""),
-        "picture": profile_obj["picture"],
-        "location": profile_obj["location"],
-        "skills": profile_obj["skills"],
-        "certificationDetails": profile_obj["certificationDetails"],
-        "leetcodeProfile": profile_obj["leetcodeProfile"],
-        "githubProfile": profile_obj["githubProfile"],
-        "githubUsername": profile_obj["githubUsername"],
-        "linkedinProfile": profile_obj["linkedinProfile"],
-        "linkedinUsername": profile_obj["linkedinUsername"],
-        "projects": merged_projects,
-        "profile": profile_obj,
-        "isVerified": True,
-        "emailVerified": True
-    }
-
-    if existing_idx >= 0:
-        users[existing_idx].update(user_obj)
+            user_obj, profile_obj = await anyio.to_thread.run_sync(_upsert_sql_user)
+        except Exception as exc:
+            logger.error("PostgreSQL user registration failed: %s", sanitize_db_error(exc))
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable during registration.")
     else:
-        users.insert(0, user_obj)
+        users = _load_persisted_users()
+        existing_idx = next((i for i, u in enumerate(users) if (u.get("email") or "").lower() == email), -1)
+        existing_user = users[existing_idx] if existing_idx >= 0 else {}
+        existing_profile = existing_user.get("profile") or {}
 
-    _save_persisted_users(users)
+        def _pick(new_val, prev_val, default=""):
+            if new_val is not None and str(new_val).strip() != "":
+                return new_val
+            if prev_val is not None and str(prev_val).strip() != "":
+                return prev_val
+            return default
+
+        salt, p_hash = ("", "")
+        if password:
+            salt, p_hash = _hash_permanent_password(password)
+
+        merged_projects = projects if projects else (existing_profile.get("projects") or existing_user.get("projects") or [])
+        profile_obj = {
+            **existing_profile,
+            "fullName": _pick(full_name if full_name != "Candidate" else "", existing_profile.get("fullName"), "Candidate"),
+            "emailAddress": email,
+            "mobileNumber": _pick(mobile, existing_profile.get("mobileNumber"), ""),
+            "dob": _pick(dob, existing_profile.get("dob"), ""),
+            "location": _pick(location, existing_profile.get("location"), ""),
+            "userType": _pick(data.get("userType"), existing_profile.get("userType"), "student"),
+            "experienceLevel": _pick(data.get("experienceLevel"), existing_profile.get("experienceLevel"), "fresher"),
+            "preferredDomain": _pick(data.get("preferredDomain"), existing_profile.get("preferredDomain"), "ai"),
+            "skills": _pick(skills, existing_profile.get("skills"), ""),
+            "certificationDetails": _pick(certification_details, existing_profile.get("certificationDetails"), ""),
+            "leetcodeProfile": _pick(leetcode_profile, existing_profile.get("leetcodeProfile"), ""),
+            "githubProfile": _pick(github_profile, existing_profile.get("githubProfile"), ""),
+            "githubUsername": _pick(github_username, existing_profile.get("githubUsername"), ""),
+            "linkedinProfile": _pick(linkedin_profile, existing_profile.get("linkedinProfile"), ""),
+            "linkedinUsername": _pick(linkedin_username, existing_profile.get("linkedinUsername"), ""),
+            "picture": _pick(picture, existing_profile.get("picture"), ""),
+            "projects": merged_projects
+        }
+
+        user_obj = {
+            "id": existing_user.get("id") if existing_idx >= 0 else secrets.token_hex(16),
+            "name": profile_obj["fullName"],
+            "email": email,
+            "passwordSalt": salt or existing_user.get("passwordSalt", ""),
+            "passwordHash": p_hash or existing_user.get("passwordHash", ""),
+            "password": password or existing_user.get("password", ""),
+            "picture": profile_obj["picture"],
+            "location": profile_obj["location"],
+            "skills": profile_obj["skills"],
+            "certificationDetails": profile_obj["certificationDetails"],
+            "leetcodeProfile": profile_obj["leetcodeProfile"],
+            "githubProfile": profile_obj["githubProfile"],
+            "githubUsername": profile_obj["githubUsername"],
+            "linkedinProfile": profile_obj["linkedinProfile"],
+            "linkedinUsername": profile_obj["linkedinUsername"],
+            "projects": merged_projects,
+            "profile": profile_obj,
+            "isVerified": True,
+            "emailVerified": True
+        }
+
+        if existing_idx >= 0:
+            users[existing_idx].update(user_obj)
+        else:
+            users.insert(0, user_obj)
+
+        _save_persisted_users(users)
 
     # Index non-secret searchable summary chunks into persistent ChromaDB without modifying users.json
     try:
@@ -935,6 +1375,8 @@ async def register_candidate_profile(request: Request):
         )
     except Exception as idx_err:
         print("[CHROMA PROFILE INDEX WARNING]:", idx_err)
+
+    await anyio.to_thread.run_sync(invalidate_cache_namespace, "profiles")
 
     return {
         "success": True,
@@ -965,32 +1407,62 @@ async def login_candidate_profile(request: Request):
     if not email:
         raise HTTPException(status_code=400, detail="Email is required.")
 
-    users = _load_persisted_users()
-    user = next((u for u in users if (u.get("email") or "").lower() == email), None)
+    if _use_sql_db():
+        try:
+            def _authenticate_sql():
+                with session_scope() as db:
+                    row = UserRepository.get_by_email(db, email)
+                    if not row:
+                        return None, False
+                    stored_salt = row.password_salt or ""
+                    stored_hash = row.password_hash or ""
+                    plain_pass = row.legacy_password or ""
+                    if stored_hash:
+                        valid = _verify_candidate_password(password, stored_salt, stored_hash)
+                    elif plain_pass:
+                        valid = (password == plain_pass)
+                    else:
+                        salt, p_hash = _hash_permanent_password(password)
+                        UserRepository.set_password(db, row, salt=salt, password_hash=p_hash)
+                        valid = True
+                    return row.to_legacy_dict(include_auth_secrets=False), valid
 
-    if not user:
-        raise HTTPException(status_code=404, detail="Account not found. Please create a profile first.")
+            user, is_valid = await anyio.to_thread.run_sync(_authenticate_sql)
+        except Exception as exc:
+            logger.error("PostgreSQL login lookup failed: %s", sanitize_db_error(exc))
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable during authentication.")
 
-    stored_salt = user.get("passwordSalt", "")
-    stored_hash = user.get("passwordHash", "")
-    plain_pass = user.get("password", "")
-
-    is_valid = False
-    if stored_hash:
-        is_valid = _verify_candidate_password(password, stored_salt, stored_hash)
-    elif plain_pass:
-        is_valid = (password == plain_pass)
+        if not user:
+            raise HTTPException(status_code=404, detail="Account not found. Please create a profile first.")
+        if not is_valid:
+            raise HTTPException(status_code=401, detail="Incorrect password. Please try again.")
     else:
-        # If no password was set, accept input as new permanent password
-        salt, p_hash = _hash_permanent_password(password)
-        user["passwordSalt"] = salt
-        user["passwordHash"] = p_hash
-        user["password"] = password
-        _save_persisted_users(users)
-        is_valid = True
+        users = _load_persisted_users()
+        user = next((u for u in users if (u.get("email") or "").lower() == email), None)
 
-    if not is_valid:
-        raise HTTPException(status_code=401, detail="Incorrect password. Please try again.")
+        if not user:
+            raise HTTPException(status_code=404, detail="Account not found. Please create a profile first.")
+
+        stored_salt = user.get("passwordSalt", "")
+        stored_hash = user.get("passwordHash", "")
+        plain_pass = user.get("password", "")
+
+        is_valid = False
+        if stored_hash:
+            is_valid = _verify_candidate_password(password, stored_salt, stored_hash)
+        elif plain_pass:
+            is_valid = (password == plain_pass)
+        else:
+            # If no password was set, accept input as new permanent password
+            salt, p_hash = _hash_permanent_password(password)
+            user["passwordSalt"] = salt
+            user["passwordHash"] = p_hash
+            user["password"] = password
+            _save_persisted_users(users)
+            is_valid = True
+
+        if not is_valid:
+            raise HTTPException(status_code=401, detail="Incorrect password. Please try again.")
 
     # Safe user object for client
     candidate_name = user.get("name") or (user.get("profile", {}) or {}).get("fullName") or email.split("@")[0]
@@ -1002,12 +1474,168 @@ async def login_candidate_profile(request: Request):
         "profile": user.get("profile") or {}
     }
 
-    return {
+    await anyio.to_thread.run_sync(invalidate_cache_namespace, "profiles")
+    session_token = await anyio.to_thread.run_sync(
+        create_session_token, safe_user.get("id"), email, candidate_name
+    )
+
+    body: Dict[str, Any] = {
         "success": True,
         "message": f"Welcome back, {candidate_name}!",
         "user": safe_user,
-        "redirect": "dashboard.html"
+        "redirect": "dashboard.html",
     }
+    if session_token:
+        body["sessionToken"] = session_token
+    resp = JSONResponse(content=body)
+    if session_token:
+        resp.set_cookie(
+            key="autohire_session",
+            value=session_token,
+            httponly=True,
+            samesite="lax",
+            max_age=86400,
+        )
+    return resp
+
+
+@app.post("/api/auth/send-otp")
+@app.post("/api/auth/resend-otp")
+async def send_or_resend_otp(request: Request):
+    """Generate and store a single-use hashed 6-digit OTP in Upstash Redis with strict TTL & resend cooldown."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = dict(await request.form())
+
+    email = str(data.get("email") or data.get("targetEmail") or "").strip().lower()
+    purpose = str(data.get("purpose") or "login").strip().lower()[:32] or "login"
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Valid email address is required.")
+
+    try:
+        challenge = await anyio.to_thread.run_sync(create_otp_challenge, email, purpose)
+    except RedisUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    if challenge.get("rate_limited"):
+        retry_after = int(challenge.get("retry_after_seconds") or 30)
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            content={
+                "success": False,
+                "secondsRemaining": retry_after,
+                "message": f"Please wait {retry_after} second(s) before requesting another verification code.",
+            },
+        )
+
+    sent, mail_detail = await anyio.to_thread.run_sync(_send_otp_email_sync, email, challenge["otp"])
+    allow_dev_no_smtp = os.getenv("AUTOHIRE_ALLOW_DEV_OTP_WITHOUT_SMTP", "false").lower() in {"1", "true", "yes"}
+    if not sent and not allow_dev_no_smtp:
+        raise HTTPException(status_code=503, detail=f"OTP email delivery unavailable ({mail_detail}).")
+
+    payload: Dict[str, Any] = {
+        "success": True,
+        "message": "Verification code dispatched.",
+        "challengeToken": challenge["challenge_token"],
+        "tempToken": challenge["challenge_token"],
+        "expiresIn": challenge["expires_in"],
+        "storage": challenge["storage"],
+    }
+    if os.getenv("AUTOHIRE_EXPOSE_DEV_OTP", "false").lower() in {"1", "true", "yes"}:
+        payload["devOtp"] = challenge["otp"]
+    return payload
+
+
+@app.post("/api/auth/verify-otp")
+async def verify_login_otp(request: Request):
+    """Verify a 6-digit OTP once against Upstash Redis; never bypasses verification on Redis errors."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = dict(await request.form())
+
+    otp_code = str(data.get("otp") or data.get("code") or "").strip()
+    challenge_token = str(data.get("challengeToken") or data.get("tempToken") or "").strip()
+    email = str(data.get("email") or "").strip().lower()
+    purpose = str(data.get("purpose") or "login").strip().lower()[:32] or "login"
+
+    try:
+        res = await anyio.to_thread.run_sync(verify_otp_challenge, otp_code, challenge_token, email, purpose)
+    except RedisUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    if not res.get("valid"):
+        raise HTTPException(status_code=int(res.get("status_code") or 400), detail=res.get("error") or "Invalid OTP.")
+
+    session_token = None
+    safe_user = None
+    if email:
+        if _use_sql_db():
+            try:
+                def _lookup_verified():
+                    with session_scope() as db:
+                        row = UserRepository.get_by_email(db, email)
+                        return row.to_legacy_dict(include_auth_secrets=False) if row else None
+
+                safe_user = await anyio.to_thread.run_sync(_lookup_verified)
+            except Exception as db_exc:
+                logger.warning("Verified OTP profile lookup skipped: %s", sanitize_db_error(db_exc))
+        else:
+            users = _load_persisted_users()
+            matched = next((u for u in users if (u.get("email") or "").lower() == email), None)
+            if matched:
+                safe_user = {k: v for k, v in matched.items() if k not in {"password", "passwordHash", "passwordSalt"}}
+
+        user_id = (safe_user or {}).get("id") or res.get("email_hash")
+        name = (safe_user or {}).get("name") or email.split("@")[0]
+        session_token = await anyio.to_thread.run_sync(create_session_token, user_id, email, name)
+
+    out: Dict[str, Any] = {
+        "success": True,
+        "verified": True,
+        "message": "OTP verification successful.",
+        "user": safe_user,
+    }
+    if session_token:
+        out["sessionToken"] = session_token
+    resp = JSONResponse(content=out)
+    if session_token:
+        resp.set_cookie(
+            key="autohire_session",
+            value=session_token,
+            httponly=True,
+            samesite="lax",
+            max_age=86400,
+        )
+    return resp
+
+
+@app.get("/api/auth/session")
+async def get_active_auth_session(request: Request):
+    """Validate opaque Redis session token (fails closed with 401/503)."""
+    token = _extract_session_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    try:
+        session_info = await anyio.to_thread.run_sync(get_session_data, token)
+    except RedisUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    if not session_info:
+        raise HTTPException(status_code=401, detail="Session expired or invalid.")
+    return {"success": True, "authenticated": True, "session": session_info}
+
+
+@app.post("/api/auth/logout")
+async def logout_auth_session(request: Request):
+    """Revoke temporary Redis session token and clear cookie."""
+    token = _extract_session_token(request)
+    revoked = await anyio.to_thread.run_sync(revoke_session_token, token) if token else False
+    resp = JSONResponse(content={"success": True, "revoked": bool(revoked)})
+    resp.delete_cookie("autohire_session")
+    return resp
 
 @app.post("/analyzer")
 @app.post("/api/analyzer")
@@ -1016,7 +1644,8 @@ async def backendreal_analyze_resume(
     file: Optional[UploadFile] = File(None),
     resume_text: Optional[str] = Form(""),
     company_skills: Optional[str] = Form(""),
-    target_skills: Optional[str] = Form("")
+    target_skills: Optional[str] = Form(""),
+    candidate_email: Optional[str] = Form("")
 ):
     import re
     from context_resume_parser.document_extractor import extract_document_with_layout, analyze_document_structure
@@ -1036,6 +1665,36 @@ async def backendreal_analyze_resume(
 
     if not text:
         text = "Sample Candidate Resume"
+
+    analyzer_cache_key = make_cache_key(
+        "analyzer",
+        hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest(),
+        (company_skills or "").strip().lower(),
+        (target_skills or "").strip().lower(),
+        Path(file.filename).suffix.lower() if file and file.filename else ".txt",
+        _vector_cache_signature(),
+    )
+    cached_analysis = await anyio.to_thread.run_sync(cache_get_json, "analyzer", analyzer_cache_key)
+    if isinstance(cached_analysis, dict):
+        result_copy = dict(cached_analysis)
+        if _use_sql_db():
+            resolved_email = (candidate_email or "").strip().lower()
+            if resolved_email:
+                try:
+                    def _persist_cached_analysis() -> int:
+                        with session_scope() as db:
+                            rec = AnalysisRepository.save_analysis_result(
+                                db,
+                                result_payload=result_copy,
+                                email=resolved_email,
+                            )
+                            return rec.id
+
+                    result_copy["analysis_id"] = await anyio.to_thread.run_sync(_persist_cached_analysis)
+                    await anyio.to_thread.run_sync(invalidate_cache_namespace, "analysis_history")
+                except Exception as db_err:
+                    logger.warning("PostgreSQL analysis history warning: %s", sanitize_db_error(db_err))
+        return result_copy
 
     text_lower = text.lower()
     words = re.findall(r"\b\w+\b", text)
@@ -1194,7 +1853,7 @@ async def backendreal_analyze_resume(
     feedback.append(f"📊 Quantifiable Metrics: Found {len(numbers)} numerical data points.")
     feedback.append(f"🏷️ Audited ATS Match Score: {ats_score}/100.")
 
-    return {
+    analysis_response = {
         "success": True,
         "is_valid_resume": is_valid_resume,
         "is_complete_resume": is_valid_resume,
@@ -1233,6 +1892,77 @@ async def backendreal_analyze_resume(
         "precision_study_manual": f"# {domain_name} Precision Manual\n\n- Candidate Field: {discipline}\n- ATS Readiness: {ats_score}/100\n- Primary Goal: Master core theoretical background and practical implementation in {discipline}."
     }
 
+    def _prepare_analyzer_cache_payload(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                if k == "evidence_quote" and isinstance(v, str) and "not mentioned" not in v.lower():
+                    out[k] = "Verified in resume text."
+                else:
+                    out[k] = _prepare_analyzer_cache_payload(v)
+            return out
+        if isinstance(obj, list):
+            return [_prepare_analyzer_cache_payload(item) for item in obj]
+        return obj
+
+    await anyio.to_thread.run_sync(
+        cache_set_json,
+        "analyzer",
+        analyzer_cache_key,
+        _prepare_analyzer_cache_payload(analysis_response),
+        cache_ttl_for("analyzer"),
+    )
+
+    if _use_sql_db():
+        resolved_email = (candidate_email or "").strip().lower()
+        if not resolved_email and parsed_ctx is not None:
+            contact_obj = getattr(parsed_ctx, "contact", None)
+            resolved_email = str(getattr(contact_obj, "email", "") or "").strip().lower()
+
+        try:
+            def _persist_analysis() -> int:
+                with session_scope() as db:
+                    rec = AnalysisRepository.save_analysis_result(
+                        db,
+                        result_payload=analysis_response,
+                        email=resolved_email,
+                    )
+                    return rec.id
+
+            analysis_response["analysis_id"] = await anyio.to_thread.run_sync(_persist_analysis)
+            await anyio.to_thread.run_sync(invalidate_cache_namespace, "analysis_history")
+        except Exception as db_err:
+            logger.warning("PostgreSQL analysis history warning: %s", sanitize_db_error(db_err))
+
+    return analysis_response
+
+
+@app.get("/api/analysis/history")
+async def get_analysis_history(email: str = "", limit: int = 20):
+    """Retrieve persisted resume analysis history for a candidate without loading entire tables into RAM."""
+    if not email.strip():
+        return {"success": True, "total": 0, "history": []}
+    if not _use_sql_db():
+        return {"success": True, "total": 0, "history": [], "database_active": False}
+
+    hist_key = make_cache_key("analysis_history", hash_identity(email), int(limit or 20))
+    cached_hist = await anyio.to_thread.run_sync(cache_get_json, "analysis_history", hist_key)
+    if isinstance(cached_hist, dict):
+        return cached_hist
+
+    try:
+        def _fetch_history():
+            with session_scope() as db:
+                return AnalysisRepository.list_history_by_email(db, email=email, limit=limit)
+
+        rows = await anyio.to_thread.run_sync(_fetch_history)
+        payload = {"success": True, "total": len(rows), "history": rows, "database_active": True}
+        await anyio.to_thread.run_sync(cache_set_json, "analysis_history", hist_key, payload, cache_ttl_for("dashboard"))
+        return payload
+    except Exception as exc:
+        logger.error("PostgreSQL analysis history read failed: %s", sanitize_db_error(exc))
+        raise HTTPException(status_code=503, detail="Database temporarily unavailable while reading analysis history.")
+
 
 class UnifiedChatRequest(BaseModel):
     query: str
@@ -1249,6 +1979,13 @@ async def unified_rag_chat(request: UnifiedChatRequest):
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
     top_k = max(1, min(20, int(request.top_k or 3)))
+    chat_key = make_cache_key(
+        "rag_chat", query, top_k, request.min_similarity, request.category, _vector_cache_signature()
+    )
+    cached_chat = await anyio.to_thread.run_sync(cache_get_json, "rag", chat_key)
+    if isinstance(cached_chat, dict):
+        return {"user": request.user_email, **cached_chat}
+
     rag_result = await anyio.to_thread.run_sync(
         lambda: retrieve_rag_context(
             query=query,
@@ -1260,8 +1997,7 @@ async def unified_rag_chat(request: UnifiedChatRequest):
     )
     retrieved_chunks = rag_result.get("retrieved_context") or []
     if not retrieved_chunks:
-        return {
-            "user": request.user_email,
+        cacheable = {
             "query": query,
             "retrieved_context": [],
             "answer": "No closely matching knowledge base passages met the relevance threshold for this query.",
@@ -1271,9 +2007,10 @@ async def unified_rag_chat(request: UnifiedChatRequest):
             "embedding_dimension": rag_result["embedding_dimension"],
             "similarity_scores": [],
         }
+        await anyio.to_thread.run_sync(cache_set_json, "rag", chat_key, cacheable, cache_ttl_for("rag"))
+        return {"user": request.user_email, **cacheable}
 
-    return {
-        "user": request.user_email,
+    cacheable = {
         "query": query,
         "retrieved_context": retrieved_chunks,
         "answer": "Based on knowledge base:\n" + "\n".join(retrieved_chunks),
@@ -1283,6 +2020,8 @@ async def unified_rag_chat(request: UnifiedChatRequest):
         "embedding_dimension": rag_result["embedding_dimension"],
         "similarity_scores": [m["similarity"] for m in rag_result["matches"]],
     }
+    await anyio.to_thread.run_sync(cache_set_json, "rag", chat_key, cacheable, cache_ttl_for("rag"))
+    return {"user": request.user_email, **cacheable}
 
 
 @app.get("/api/rag/search")
@@ -1291,6 +2030,11 @@ async def unified_rag_search(q: str = "", prompt: str = "", k: int = 5, category
     effective_k = max(1, min(20, int(k or 5)))
     if not query:
         return {"success": True, "query": "", "count": 0, "results": []}
+
+    search_key = make_cache_key("rag_search", query, effective_k, category, _vector_cache_signature())
+    cached_search = await anyio.to_thread.run_sync(cache_get_json, "rag", search_key)
+    if isinstance(cached_search, dict):
+        return cached_search
 
     rag_res = await anyio.to_thread.run_sync(
         lambda: retrieve_rag_context(
@@ -1310,7 +2054,7 @@ async def unified_rag_search(q: str = "", prompt: str = "", k: int = 5, category
         }
         for m in rag_res["matches"]
     ]
-    return {
+    payload = {
         "success": True,
         "query": query,
         "count": len(results),
@@ -1319,16 +2063,108 @@ async def unified_rag_search(q: str = "", prompt: str = "", k: int = 5, category
         "embedding_model": rag_res["embedding_model"],
         "embedding_dimension": rag_res["embedding_dimension"],
     }
+    await anyio.to_thread.run_sync(cache_set_json, "rag", search_key, payload, cache_ttl_for("rag"))
+    return payload
 
 
 @app.get("/api/courses")
-async def unified_list_courses(query: str = "", level: Optional[str] = None, category: Optional[str] = None):
-    return {
+async def unified_list_courses(
+    query: str = "",
+    level: Optional[str] = None,
+    category: Optional[str] = None,
+    semantic: bool = False,
+):
+    course_key = make_cache_key(
+        "courses_list",
+        query.strip().lower(),
+        level,
+        category,
+        bool(semantic),
+        _vector_cache_signature() if semantic else None,
+    )
+    cached_courses = await anyio.to_thread.run_sync(cache_get_json, "courses", course_key)
+    if isinstance(cached_courses, dict):
+        return cached_courses
+
+    courses = curriculum_engine.search_courses(query=query, level=level, category=category)
+    payload: Dict[str, Any] = {
         "total_courses": len(curriculum_engine.courses),
         "categories": curriculum_engine.categories,
         "levels": curriculum_engine.levels,
-        "courses": curriculum_engine.search_courses(query=query, level=level, category=category),
+        "courses": courses,
     }
+    if semantic and (query or "").strip():
+        try:
+            rag_res = await anyio.to_thread.run_sync(
+                lambda: retrieve_rag_context(
+                    query=query.strip(),
+                    collection_key="rag",
+                    top_k=8,
+                    category=category,
+                )
+            )
+            payload["semantic_matches"] = [
+                {
+                    "id": m["id"],
+                    "title": (m["metadata"] or {}).get("title") or m["id"],
+                    "category": (m["metadata"] or {}).get("category", "General"),
+                    "text": m["text"],
+                    "similarity": m["similarity"],
+                }
+                for m in (rag_res.get("matches") or [])
+            ]
+            payload["embedding_model"] = rag_res.get("embedding_model")
+            payload["embedding_dimension"] = rag_res.get("embedding_dimension")
+        except Exception as sem_err:
+            logger.warning("Course semantic search fallback warning: %s", sem_err)
+            payload["semantic_matches"] = []
+    await anyio.to_thread.run_sync(cache_set_json, "courses", course_key, payload, cache_ttl_for("courses"))
+    return payload
+
+
+@app.get("/api/courses/semantic-search")
+async def unified_course_semantic_search(q: str = "", category: Optional[str] = None, top_k: int = 8):
+    query = (q or "").strip()
+    if not query:
+        return {"success": True, "query": "", "count": 0, "matches": []}
+    eff_k = max(1, min(20, int(top_k or 8)))
+    course_sem_key = make_cache_key("courses_sem", query.lower(), category, eff_k, _vector_cache_signature())
+    cached_sem = await anyio.to_thread.run_sync(cache_get_json, "courses", course_sem_key)
+    if isinstance(cached_sem, dict):
+        return cached_sem
+
+    rag_res = await anyio.to_thread.run_sync(
+        lambda: retrieve_rag_context(
+            query=query,
+            collection_key="rag",
+            top_k=eff_k,
+            category=category,
+        )
+    )
+    course_hits = [
+        m for m in (rag_res.get("matches") or []) if str(m.get("id", "")).startswith("course::")
+    ] or (rag_res.get("matches") or [])
+    payload = {
+        "success": True,
+        "query": query,
+        "count": len(course_hits),
+        "backend": rag_res.get("backend"),
+        "vector_store": rag_res.get("vector_store", "chroma"),
+        "embedding_model": rag_res.get("embedding_model"),
+        "embedding_dimension": rag_res.get("embedding_dimension"),
+        "matches": [
+            {
+                "id": m["id"],
+                "title": (m["metadata"] or {}).get("title") or m["id"],
+                "category": (m["metadata"] or {}).get("category", "General"),
+                "similarity": m["similarity"],
+                "text": m["text"],
+            }
+            for m in course_hits
+        ],
+    }
+    await anyio.to_thread.run_sync(cache_set_json, "courses", course_sem_key, payload, cache_ttl_for("courses"))
+    return payload
 
 
 @app.get("/api/courses/{course_name}/subjects")

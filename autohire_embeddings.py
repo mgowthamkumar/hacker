@@ -1,34 +1,67 @@
-"""Shared singleton embedding service for AutoHire AI (BGE Base + MiniLM rollback/eval)."""
+"""Shared singleton and Hugging Face InferenceClient embedding service for AutoHire AI."""
 
 from __future__ import annotations
 
+import asyncio
 import gc
+import hashlib
 import logging
 import math
 import os
+import re
 import threading
 import time
+import weakref
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 import anyio
+import httpx
 import numpy as np
 
 logger = logging.getLogger("autohire.embeddings")
 if not logger.handlers:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 
-BGE_MODEL_NAME = os.getenv("AUTOHIRE_EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
-BGE_DIMENSION = 768
+BGE_BASE_MODEL_NAME = "BAAI/bge-base-en-v1.5"
+BGE_SMALL_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+KNOWN_MODEL_DIMENSIONS: Dict[str, int] = {
+    "BAAI/bge-base-en-v1.5": 768,
+    "BAAI/bge-small-en-v1.5": 384,
+    "BAAI/bge-large-en-v1.5": 1024,
+    "sentence-transformers/all-MiniLM-L6-v2": 384,
+    "all-MiniLM-L6-v2": 384,
+}
+
+BGE_MODEL_NAME = os.getenv("AUTOHIRE_EMBEDDING_MODEL", BGE_BASE_MODEL_NAME)
+BGE_DIMENSION = KNOWN_MODEL_DIMENSIONS.get(BGE_MODEL_NAME, 768)
 BGE_QUERY_INSTRUCTION = os.getenv(
     "AUTOHIRE_BGE_QUERY_INSTRUCTION",
     "Represent this sentence for searching relevant passages: ",
 )
+DEFAULT_HF_PROVIDER = os.getenv("HF_PROVIDER", "hf-inference")
+DEFAULT_HF_BGE_ENDPOINT = f"https://router.huggingface.co/hf-inference/models/{BGE_MODEL_NAME}"
+DEFAULT_OPENAI_ROUTER_ENDPOINT = "https://router.huggingface.co/v1/embeddings"
 
 MINILM_MODEL_NAME = os.getenv("AUTOHIRE_LEGACY_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
 MINILM_DIMENSION = 384
 
 DEFAULT_BATCH_SIZE = max(1, int(os.getenv("AUTOHIRE_EMBED_BATCH_SIZE", "8")))
+
+_VALID_PROVIDERS = {
+    "local",
+    "sentence_transformers",
+    "external",
+    "remote",
+    "hf",
+    "hf_inference",
+    "hf-inference",
+    "huggingface",
+    "tei",
+    "openai_compatible",
+}
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 def configure_local_hf_cache() -> str:
@@ -223,10 +256,581 @@ class _ModelManager:
 
 _MANAGER = _ModelManager()
 _INFERENCE_SEMAPHORE = threading.BoundedSemaphore(max(1, int(os.getenv("AUTOHIRE_EMBED_MAX_CONCURRENCY", "1"))))
+_EXTERNAL_SYNC_SEMAPHORE = threading.BoundedSemaphore(max(1, int(os.getenv("AUTOHIRE_BGE_MAX_CONCURRENCY", "4"))))
+_EXTERNAL_CLIENT_LOCK = threading.RLock()
+_SYNC_HTTP_CLIENT: Optional[httpx.Client] = None
+_SYNC_HTTP_CLIENT_TIMEOUT: Optional[float] = None
+_ASYNC_HTTP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+_HF_SYNC_CLIENTS: Dict[Tuple[str, str, str, str, float], Any] = {}
+_HF_ASYNC_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[Tuple[str, str, str, str, float], Any]]" = weakref.WeakKeyDictionary()
+_EXTERNAL_STATE_LOCK = threading.RLock()
+_EXTERNAL_STATE: Dict[str, Any] = {
+    "last_latency_ms": None,
+    "last_error": None,
+    "ready": False,
+}
+
+
+def get_embedding_provider() -> str:
+    """Return 'local' or configured external embedding provider alias (default: 'local')."""
+    raw = (os.getenv("AUTOHIRE_EMBEDDING_PROVIDER") or "local").strip().lower()
+    if not raw or raw == "sentence_transformers":
+        return "local"
+    if raw not in _VALID_PROVIDERS:
+        raise ValueError(
+            f"Unsupported AUTOHIRE_EMBEDDING_PROVIDER '{raw}'. "
+            f"Expected 'local' or one of {sorted(_VALID_PROVIDERS - {'local', 'sentence_transformers'})}."
+        )
+    return raw
+
+
+def is_external_embedding_enabled() -> bool:
+    """Return True only when remote Hugging Face / HTTP embedding inference is explicitly enabled."""
+    return get_embedding_provider() != "local"
+
+
+def get_hf_provider() -> str:
+    """Return configured Hugging Face provider name (defaults to HF_PROVIDER env or 'hf-inference')."""
+    raw = (os.getenv("HF_PROVIDER") or DEFAULT_HF_PROVIDER or "hf-inference").strip().lower()
+    if raw in {"hf_inference", "hf"}:
+        return "hf-inference"
+    return raw
+
+
+def get_hf_embedding_model() -> str:
+    """Return Hugging Face embedding model configured via HF_EMBEDDING_MODEL or AUTOHIRE_EMBEDDING_MODEL."""
+    explicit = (os.getenv("HF_EMBEDDING_MODEL") or "").strip()
+    if explicit:
+        return explicit
+    return (os.getenv("AUTOHIRE_EMBEDDING_MODEL") or BGE_BASE_MODEL_NAME).strip()
+
+
+def get_model_dimension(model_name: str) -> int:
+    """Resolve strict expected vector dimension for the configured embedding model."""
+    clean = (model_name or "").strip()
+    if clean in KNOWN_MODEL_DIMENSIONS:
+        return KNOWN_MODEL_DIMENSIONS[clean]
+    env_dim = (os.getenv("AUTOHIRE_EMBEDDING_DIMENSION") or "").strip()
+    if env_dim.isdigit() and int(env_dim) > 0:
+        return int(env_dim)
+    raise ValueError(
+        f"Unknown embedding dimension for model '{clean}'. "
+        f"Known models: {sorted(KNOWN_MODEL_DIMENSIONS)} (or set AUTOHIRE_EMBEDDING_DIMENSION)."
+    )
+
+
+def get_active_bge_model_name() -> str:
+    """Return active BGE model ID strictly preserving model selection without silent fallback."""
+    if is_external_embedding_enabled():
+        return get_hf_embedding_model()
+    return (os.getenv("AUTOHIRE_EMBEDDING_MODEL") or BGE_MODEL_NAME).strip()
+
+
+def get_active_bge_dimension() -> int:
+    """Return active BGE vector dimension (384 for bge-small-en-v1.5, 768 for bge-base-en-v1.5)."""
+    return get_model_dimension(get_active_bge_model_name())
+
+
+def _resolve_external_endpoint(provider: Optional[str] = None, model_name: Optional[str] = None) -> str:
+    prov = (provider or get_embedding_provider()).strip().lower()
+    explicit = (os.getenv("AUTOHIRE_BGE_API_URL") or "").strip()
+    if explicit:
+        return explicit
+    if prov == "openai_compatible":
+        return DEFAULT_OPENAI_ROUTER_ENDPOINT
+    target_model = model_name or get_active_bge_model_name()
+    hf_prov = get_hf_provider()
+    return f"https://router.huggingface.co/{hf_prov}/models/{target_model}"
+
+
+def _sanitize_endpoint_for_telemetry(endpoint: str) -> str:
+    try:
+        parsed = urlsplit(endpoint)
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme and parsed.netloc else endpoint
+    except Exception:
+        return endpoint
+
+
+def _sanitize_error_message(msg: str) -> str:
+    clean = re.sub(r"hf_[A-Za-z0-9]{10,}", "hf_***", str(msg or ""))
+    clean = re.sub(r"Bearer\s+\S+", "Bearer ***", clean, flags=re.IGNORECASE)
+    return clean[:260]
+
+
+def _resolve_external_api_key() -> str:
+    for env_name in ("HF_TOKEN", "AUTOHIRE_BGE_API_KEY", "HUGGINGFACE_API_KEY", "HUGGINGFACEHUB_API_TOKEN"):
+        val = (os.getenv(env_name) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _external_timeout_seconds() -> float:
+    try:
+        return max(1.0, float(os.getenv("AUTOHIRE_BGE_TIMEOUT_SECONDS", "30.0")))
+    except ValueError:
+        return 30.0
+
+
+def _external_max_retries() -> int:
+    try:
+        return max(0, min(4, int(os.getenv("AUTOHIRE_BGE_MAX_RETRIES", "2"))))
+    except ValueError:
+        return 2
+
+
+def _external_retry_backoff() -> float:
+    try:
+        return max(0.05, float(os.getenv("AUTOHIRE_BGE_RETRY_BACKOFF", "0.75")))
+    except ValueError:
+        return 0.75
+
+
+def _is_openai_embeddings_endpoint(endpoint: str, provider: str) -> bool:
+    return provider == "openai_compatible" or endpoint.rstrip("/").endswith("/embeddings")
+
+
+def _build_external_payload(items: Sequence[str], endpoint: str, provider: str, model_name: Optional[str] = None) -> Dict[str, Any]:
+    target_model = model_name or get_active_bge_model_name()
+    if _is_openai_embeddings_endpoint(endpoint, provider):
+        return {
+            "model": target_model,
+            "input": list(items),
+            "encoding_format": "float",
+        }
+    return {
+        "inputs": list(items),
+        "normalize": True,
+        "truncate": True,
+    }
+
+
+def _build_external_headers(api_key: str) -> Dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "AutoHireAI/2.0",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _parse_external_response(data: Any, expected_count: int, expected_dim: Optional[int] = None) -> List[List[float]]:
+    target_dim = expected_dim or get_active_bge_dimension()
+    if isinstance(data, dict):
+        if data.get("error"):
+            raise RuntimeError(f"External BGE inference API error: {_sanitize_error_message(str(data.get('error')))}")
+        rows = data.get("data")
+        if not isinstance(rows, list):
+            raise ValueError("External BGE inference response dict missing 'data' embeddings list.")
+        ordered = sorted(rows, key=lambda row: int(row.get("index", 0)) if isinstance(row, dict) else 0)
+        vectors = []
+        for row in ordered:
+            if not isinstance(row, dict) or not isinstance(row.get("embedding"), list):
+                raise ValueError("External BGE inference response row missing 'embedding' list.")
+            vectors.append(row["embedding"])
+        arr = np.asarray(vectors, dtype=np.float32)
+    elif isinstance(data, np.ndarray):
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim == 1 and expected_count == 1:
+            arr = arr.reshape(1, -1)
+    elif isinstance(data, list):
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim == 1 and expected_count == 1:
+            arr = arr.reshape(1, -1)
+    else:
+        raise ValueError(f"Unexpected external BGE response type: {type(data).__name__}.")
+
+    if arr.ndim == 3:
+        raise ValueError(
+            "External embedding endpoint returned unpooled 3D token embeddings; "
+            f"configure a CLS-pooled BGE endpoint returning 2D {target_dim}-d vectors."
+        )
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D embedding matrix, got shape {arr.shape}.")
+    if arr.shape[0] != expected_count:
+        raise ValueError(f"Expected {expected_count} embeddings from external API, got {arr.shape[0]}.")
+    return _validate_vectors(arr, target_dim, expect_normalized=True)
+
+
+def _compute_retry_delay(attempt: int, retry_after_header: Optional[str] = None) -> float:
+    if retry_after_header:
+        try:
+            parsed = float(retry_after_header.strip())
+            if parsed > 0:
+                return min(10.0, parsed)
+        except ValueError:
+            pass
+    return min(10.0, _external_retry_backoff() * (2 ** attempt))
+
+
+def _raise_for_status_code(status_code: int, detail: str, endpoint: str, model_name: str = "") -> None:
+    safe_url = _sanitize_endpoint_for_telemetry(endpoint)
+    safe_detail = _sanitize_error_message(detail)
+    model_hint = f" for model '{model_name}'" if model_name else ""
+    if status_code == 401:
+        raise RuntimeError(f"Hugging Face authentication failed (HTTP 401){model_hint} at {safe_url}.")
+    if status_code == 402:
+        raise RuntimeError(
+            f"Hugging Face Inference Provider returned HTTP 402 (pre-paid credits or PRO tier required){model_hint} at {safe_url}."
+        )
+    if status_code == 403:
+        raise RuntimeError(f"Hugging Face inference access forbidden (HTTP 403){model_hint} at {safe_url}.")
+    if status_code == 404:
+        raise RuntimeError(f"Hugging Face model or provider not found (HTTP 404){model_hint} at {safe_url}.")
+    suffix = f": {safe_detail}" if safe_detail else ""
+    raise RuntimeError(f"External embedding inference failed with HTTP {status_code}{model_hint} at {safe_url}{suffix}")
+
+
+def _raise_for_http_error(resp: httpx.Response, endpoint: str) -> None:
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict) and body.get("error"):
+            detail = str(body["error"])[:200]
+    except Exception:
+        detail = (resp.text or "")[:200]
+    _raise_for_status_code(resp.status_code, detail, endpoint)
+
+
+def _get_sync_http_client() -> httpx.Client:
+    global _SYNC_HTTP_CLIENT, _SYNC_HTTP_CLIENT_TIMEOUT
+    timeout = _external_timeout_seconds()
+    with _EXTERNAL_CLIENT_LOCK:
+        if _SYNC_HTTP_CLIENT is not None and not _SYNC_HTTP_CLIENT.is_closed and _SYNC_HTTP_CLIENT_TIMEOUT == timeout:
+            return _SYNC_HTTP_CLIENT
+        if _SYNC_HTTP_CLIENT is not None and not _SYNC_HTTP_CLIENT.is_closed:
+            try:
+                _SYNC_HTTP_CLIENT.close()
+            except Exception:
+                pass
+        _SYNC_HTTP_CLIENT = httpx.Client(
+            timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+        _SYNC_HTTP_CLIENT_TIMEOUT = timeout
+        return _SYNC_HTTP_CLIENT
+
+
+def _get_async_http_client() -> httpx.AsyncClient:
+    timeout = _external_timeout_seconds()
+    loop = asyncio.get_running_loop()
+    client = _ASYNC_HTTP_CLIENTS.get(loop)
+    if client is not None and not client.is_closed:
+        return client
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
+        limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+    )
+    _ASYNC_HTTP_CLIENTS[loop] = client
+    return client
+
+
+def _get_hf_inference_client(model_name: str, hf_provider: str, api_key: str, base_url: str = ""):
+    from huggingface_hub import InferenceClient
+
+    timeout = _external_timeout_seconds()
+    tok_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12] if api_key else "anon"
+    cache_key = (model_name, hf_provider, base_url, tok_digest, timeout)
+    with _EXTERNAL_CLIENT_LOCK:
+        cached = _HF_SYNC_CLIENTS.get(cache_key)
+        if cached is not None:
+            return cached
+        kwargs: Dict[str, Any] = {"token": api_key or None, "timeout": timeout}
+        if base_url:
+            kwargs["base_url"] = base_url
+        else:
+            kwargs["model"] = model_name
+            kwargs["provider"] = hf_provider
+        client = InferenceClient(**kwargs)
+        _HF_SYNC_CLIENTS[cache_key] = client
+        return client
+
+
+def _get_async_hf_inference_client(model_name: str, hf_provider: str, api_key: str, base_url: str = ""):
+    from huggingface_hub import AsyncInferenceClient
+
+    timeout = _external_timeout_seconds()
+    loop = asyncio.get_running_loop()
+    tok_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12] if api_key else "anon"
+    cache_key = (model_name, hf_provider, base_url, tok_digest, timeout)
+    with _EXTERNAL_CLIENT_LOCK:
+        per_loop = _HF_ASYNC_CLIENTS.get(loop)
+        if per_loop is None:
+            per_loop = {}
+            _HF_ASYNC_CLIENTS[loop] = per_loop
+        cached = per_loop.get(cache_key)
+        if cached is not None:
+            return cached
+        kwargs: Dict[str, Any] = {"token": api_key or None, "timeout": timeout}
+        if base_url:
+            kwargs["base_url"] = base_url
+        else:
+            kwargs["model"] = model_name
+            kwargs["provider"] = hf_provider
+        client = AsyncInferenceClient(**kwargs)
+        per_loop[cache_key] = client
+        return client
+
+
+def reset_external_http_clients() -> None:
+    """Close cached sync external HTTP and HF Inference clients cleanly (primarily for tests/shutdown)."""
+    global _SYNC_HTTP_CLIENT, _SYNC_HTTP_CLIENT_TIMEOUT
+    with _EXTERNAL_CLIENT_LOCK:
+        if _SYNC_HTTP_CLIENT is not None and not _SYNC_HTTP_CLIENT.is_closed:
+            try:
+                _SYNC_HTTP_CLIENT.close()
+            except Exception:
+                pass
+        _SYNC_HTTP_CLIENT = None
+        _SYNC_HTTP_CLIENT_TIMEOUT = None
+        _HF_SYNC_CLIENTS.clear()
+        _HF_ASYNC_CLIENTS.clear()
+    with _EXTERNAL_STATE_LOCK:
+        _EXTERNAL_STATE["last_latency_ms"] = None
+        _EXTERNAL_STATE["last_error"] = None
+        _EXTERNAL_STATE["ready"] = False
+
+
+def _record_external_status(latency_ms: Optional[float], error: Optional[str], ready: bool) -> None:
+    with _EXTERNAL_STATE_LOCK:
+        if latency_ms is not None:
+            _EXTERNAL_STATE["last_latency_ms"] = round(latency_ms, 2)
+        _EXTERNAL_STATE["last_error"] = _sanitize_error_message(error) if error else None
+        _EXTERNAL_STATE["ready"] = ready
+
+
+def _prepare_external_config():
+    provider = get_embedding_provider()
+    model_name = get_active_bge_model_name()
+    expected_dim = get_model_dimension(model_name)
+    hf_provider = get_hf_provider()
+    explicit_url = (os.getenv("AUTOHIRE_BGE_API_URL") or "").strip()
+    endpoint = _resolve_external_endpoint(provider, model_name=model_name)
+    api_key = _resolve_external_api_key()
+    use_openai = _is_openai_embeddings_endpoint(endpoint, provider)
+    if not api_key and ("router.huggingface.co" in endpoint or not explicit_url):
+        raise RuntimeError(
+            "External Hugging Face embedding requested without HF_TOKEN; set HF_TOKEN in backend environment."
+        )
+    return provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, use_openai
+
+
+def _handle_hf_exception(
+    exc: Exception,
+    attempt: int,
+    max_retries: int,
+    endpoint: str,
+    model_name: str,
+) -> Optional[float]:
+    from huggingface_hub.errors import HfHubHTTPError, InferenceTimeoutError
+
+    if isinstance(exc, HfHubHTTPError):
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", 0)
+        if status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
+            retry_after = resp.headers.get("Retry-After") if resp is not None else None
+            return _compute_retry_delay(attempt, retry_after)
+        detail = ""
+        if resp is not None:
+            try:
+                body = resp.json()
+                if isinstance(body, dict) and body.get("error"):
+                    detail = str(body["error"])[:200]
+            except Exception:
+                detail = (getattr(resp, "text", "") or "")[:200]
+        _raise_for_status_code(status_code or 500, detail or str(exc), endpoint, model_name=model_name)
+
+    if isinstance(exc, (InferenceTimeoutError, httpx.TimeoutException, httpx.TransportError)):
+        if attempt < max_retries:
+            return _compute_retry_delay(attempt)
+        msg = f"External HF embedding transport/timeout error for '{model_name}': {type(exc).__name__}"
+        raise RuntimeError(msg) from exc
+
+    raise exc
+
+
+def _embed_external_sync(items: Sequence[str], batch_size: int) -> List[List[float]]:
+    if not items:
+        return []
+    effective_batch = max(1, min(32, int(batch_size or DEFAULT_BATCH_SIZE)))
+    max_retries = _external_max_retries()
+    provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, use_openai = _prepare_external_config()
+    results: List[List[float]] = []
+
+    for start in range(0, len(items), effective_batch):
+        chunk = list(items[start : start + effective_batch])
+        t0 = time.perf_counter()
+
+        for attempt in range(max_retries + 1):
+            try:
+                if use_openai:
+                    headers = _build_external_headers(api_key)
+                    payload = _build_external_payload(chunk, endpoint, provider, model_name=model_name)
+                    with _EXTERNAL_SYNC_SEMAPHORE:
+                        resp = _get_sync_http_client().post(endpoint, headers=headers, json=payload)
+                    if resp.status_code in _RETRYABLE_STATUS_CODES:
+                        if attempt < max_retries:
+                            time.sleep(_compute_retry_delay(attempt, resp.headers.get("Retry-After")))
+                            continue
+                        _raise_for_http_error(resp, endpoint)
+                    if resp.status_code >= 400:
+                        _raise_for_http_error(resp, endpoint)
+                    vectors = _parse_external_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                else:
+                    client = _get_hf_inference_client(
+                        model_name=model_name,
+                        hf_provider=hf_provider,
+                        api_key=api_key,
+                        base_url=explicit_url,
+                    )
+                    with _EXTERNAL_SYNC_SEMAPHORE:
+                        raw = client.feature_extraction(chunk, normalize=True, truncate=True)
+                    vectors = _parse_external_response(raw, expected_count=len(chunk), expected_dim=expected_dim)
+
+                results.extend(vectors)
+                _record_external_status((time.perf_counter() - t0) * 1000.0, None, True)
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt < max_retries:
+                    time.sleep(_compute_retry_delay(attempt))
+                    continue
+                msg = f"External BGE inference transport error at {_sanitize_endpoint_for_telemetry(endpoint)}: {type(exc).__name__}"
+                _record_external_status(None, msg, False)
+                raise RuntimeError(msg) from exc
+            except Exception as exc:
+                try:
+                    delay = _handle_hf_exception(exc, attempt, max_retries, endpoint, model_name)
+                except Exception as handled_exc:
+                    _record_external_status(None, str(handled_exc), False)
+                    raise
+                if delay is not None:
+                    time.sleep(delay)
+                    continue
+                _record_external_status(None, str(exc), False)
+                raise
+
+    return results
+
+
+async def _embed_external_async(items: Sequence[str], batch_size: int) -> List[List[float]]:
+    if not items:
+        return []
+    effective_batch = max(1, min(32, int(batch_size or DEFAULT_BATCH_SIZE)))
+    max_retries = _external_max_retries()
+    provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, use_openai = _prepare_external_config()
+    results: List[List[float]] = []
+
+    for start in range(0, len(items), effective_batch):
+        chunk = list(items[start : start + effective_batch])
+        t0 = time.perf_counter()
+
+        for attempt in range(max_retries + 1):
+            try:
+                if use_openai:
+                    headers = _build_external_headers(api_key)
+                    payload = _build_external_payload(chunk, endpoint, provider, model_name=model_name)
+                    client = _get_async_http_client()
+                    resp = await client.post(endpoint, headers=headers, json=payload)
+                    if resp.status_code in _RETRYABLE_STATUS_CODES:
+                        if attempt < max_retries:
+                            await anyio.sleep(_compute_retry_delay(attempt, resp.headers.get("Retry-After")))
+                            continue
+                        _raise_for_http_error(resp, endpoint)
+                    if resp.status_code >= 400:
+                        _raise_for_http_error(resp, endpoint)
+                    vectors = _parse_external_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                else:
+                    client = _get_async_hf_inference_client(
+                        model_name=model_name,
+                        hf_provider=hf_provider,
+                        api_key=api_key,
+                        base_url=explicit_url,
+                    )
+                    raw = await client.feature_extraction(chunk, normalize=True, truncate=True)
+                    vectors = _parse_external_response(raw, expected_count=len(chunk), expected_dim=expected_dim)
+
+                results.extend(vectors)
+                _record_external_status((time.perf_counter() - t0) * 1000.0, None, True)
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt < max_retries:
+                    await anyio.sleep(_compute_retry_delay(attempt))
+                    continue
+                msg = f"External BGE inference transport error at {_sanitize_endpoint_for_telemetry(endpoint)}: {type(exc).__name__}"
+                _record_external_status(None, msg, False)
+                raise RuntimeError(msg) from exc
+            except Exception as exc:
+                try:
+                    delay = _handle_hf_exception(exc, attempt, max_retries, endpoint, model_name)
+                except Exception as handled_exc:
+                    _record_external_status(None, str(handled_exc), False)
+                    raise
+                if delay is not None:
+                    await anyio.sleep(delay)
+                    continue
+                _record_external_status(None, str(exc), False)
+                raise
+
+    return results
+
+
+def verify_hf_authentication() -> Dict[str, Any]:
+    """Validate HF_TOKEN authentication non-destructively via HfApi.whoami without printing credentials."""
+    from huggingface_hub import HfApi
+
+    api_key = _resolve_external_api_key()
+    if not api_key:
+        return {"authenticated": False, "error": "HF_TOKEN not configured"}
+    try:
+        info = HfApi(token=api_key).whoami()
+        return {
+            "authenticated": True,
+            "type": info.get("type"),
+            "is_pro": bool(info.get("isPro")),
+            "auth_type": (info.get("auth") or {}).get("type"),
+        }
+    except Exception as exc:
+        return {"authenticated": False, "error": _sanitize_error_message(str(exc))}
+
+
+def warmup_external_bge() -> Dict[str, Any]:
+    """Validate external BGE inference with a tiny probe without loading torch or SentenceTransformer."""
+    vec = embed_bge_query("software engineering warmup")
+    return {
+        "provider": get_embedding_provider(),
+        "hf_provider": get_hf_provider(),
+        "model": get_active_bge_model_name(),
+        "endpoint": _sanitize_endpoint_for_telemetry(_resolve_external_endpoint()),
+        "dimension": len(vec),
+        "l2_norm": vector_l2_norm(vec),
+        "ready": True,
+    }
+
+
+class _ExternalBGEHandle:
+    """Lightweight handle returned by get_bge_model() in external mode without importing torch."""
+
+    def __init__(self, provider: str, endpoint: str, model_name: Optional[str] = None, dimension: Optional[int] = None) -> None:
+        self.provider = provider
+        self.endpoint = _sanitize_endpoint_for_telemetry(endpoint)
+        self.model_name = model_name or get_active_bge_model_name()
+        self.dimension = dimension or get_model_dimension(self.model_name)
 
 
 def get_bge_model():
-    """Return the shared singleton SentenceTransformer instance for BAAI/bge-base-en-v1.5."""
+    """Return the shared singleton SentenceTransformer or lightweight HF InferenceClient descriptor."""
+    if is_external_embedding_enabled():
+        provider = get_embedding_provider()
+        model_name = get_active_bge_model_name()
+        dimension = get_model_dimension(model_name)
+        endpoint = _resolve_external_endpoint(provider, model_name=model_name)
+        if not _resolve_external_api_key() and "router.huggingface.co" in endpoint:
+            raise RuntimeError(
+                "External Hugging Face embedding requested without HF_TOKEN; set HF_TOKEN in backend environment."
+            )
+        return _ExternalBGEHandle(provider=provider, endpoint=endpoint, model_name=model_name, dimension=dimension)
     return _MANAGER.get_bge_model()
 
 
@@ -236,8 +840,33 @@ def get_minilm_model():
 
 
 def get_embedding_readiness() -> Dict[str, Any]:
-    """Return readiness, caching, load timing, and memory telemetry for shared embedding models."""
-    return _MANAGER.status()
+    """Return readiness, caching, load timing, external HF InferenceClient state, and memory telemetry."""
+    status = _MANAGER.status()
+    provider = get_embedding_provider()
+    active_model = get_active_bge_model_name()
+    active_dim = get_model_dimension(active_model)
+    endpoint = _resolve_external_endpoint(provider, model_name=active_model)
+    api_key_set = bool(_resolve_external_api_key())
+    external_configured = provider != "local" and (api_key_set or "router.huggingface.co" not in endpoint)
+    with _EXTERNAL_STATE_LOCK:
+        ext_snapshot = dict(_EXTERNAL_STATE)
+    status.update(
+        {
+            "provider": provider,
+            "hf_provider": get_hf_provider() if provider != "local" else None,
+            "primary_model": active_model,
+            "primary_dimension": active_dim,
+            "external_configured": external_configured,
+            "external_endpoint": _sanitize_endpoint_for_telemetry(endpoint) if provider != "local" else None,
+            "external_ready": ext_snapshot["ready"] or (external_configured and ext_snapshot["last_error"] is None),
+            "external_last_latency_ms": ext_snapshot["last_latency_ms"],
+            "external_error": ext_snapshot["last_error"],
+        }
+    )
+    if provider != "local":
+        status["primary_loaded"] = bool(external_configured and ext_snapshot["last_error"] is None)
+        status["primary_error"] = ext_snapshot["last_error"]
+    return status
 
 
 def format_bge_query(query: str) -> str:
@@ -274,32 +903,36 @@ def _encode_validated_batch(model: Any, items: Sequence[str], expected_dim: int,
 
 
 def embed_bge_documents(texts: Sequence[str], batch_size: int = DEFAULT_BATCH_SIZE) -> List[List[float]]:
-    """Generate normalized 768-d document embeddings using BAAI/bge-base-en-v1.5 (no query prefix)."""
+    """Generate normalized document embeddings using the active BGE model (no query prefix)."""
     if not isinstance(texts, (list, tuple)):
         raise ValueError("texts must be a sequence of strings.")
     if len(texts) == 0:
         return []
     cleaned = [_validate_non_empty_text(t) for t in texts]
-    return _encode_validated_batch(get_bge_model(), cleaned, BGE_DIMENSION, batch_size)
+    if is_external_embedding_enabled():
+        return _embed_external_sync(cleaned, batch_size=batch_size)
+    return _encode_validated_batch(get_bge_model(), cleaned, get_active_bge_dimension(), batch_size)
 
 
 def embed_bge_document(text: str) -> List[float]:
-    """Generate a single normalized 768-d document embedding."""
+    """Generate a single normalized BGE document embedding."""
     return embed_bge_documents([text], batch_size=1)[0]
 
 
 def embed_bge_queries(queries: Sequence[str], batch_size: int = DEFAULT_BATCH_SIZE) -> List[List[float]]:
-    """Generate normalized 768-d retrieval query embeddings with the BGE query instruction."""
+    """Generate normalized BGE retrieval query embeddings with the official BGE query instruction."""
     if not isinstance(queries, (list, tuple)):
         raise ValueError("queries must be a sequence of strings.")
     if len(queries) == 0:
         return []
     formatted = [format_bge_query(q) for q in queries]
-    return _encode_validated_batch(get_bge_model(), formatted, BGE_DIMENSION, batch_size)
+    if is_external_embedding_enabled():
+        return _embed_external_sync(formatted, batch_size=batch_size)
+    return _encode_validated_batch(get_bge_model(), formatted, get_active_bge_dimension(), batch_size)
 
 
 def embed_bge_query(query: str) -> List[float]:
-    """Generate a single normalized 768-d BGE query embedding."""
+    """Generate a single normalized BGE query embedding."""
     return embed_bge_queries([query], batch_size=1)[0]
 
 
@@ -325,13 +958,23 @@ def embed_minilm_query(query: str) -> List[float]:
 
 
 async def embed_bge_query_async(query: str) -> List[float]:
-    """Offload CPU-bound BGE query encoding to a worker thread so FastAPI event loops stay responsive."""
+    """Generate a normalized 768-d BGE query embedding via async external HTTP or worker thread."""
+    if is_external_embedding_enabled():
+        formatted = [format_bge_query(query)]
+        return (await _embed_external_async(formatted, batch_size=1))[0]
     return await anyio.to_thread.run_sync(embed_bge_query, query)
 
 
 async def embed_bge_documents_async(texts: Sequence[str], batch_size: int = DEFAULT_BATCH_SIZE) -> List[List[float]]:
-    """Offload CPU-bound BGE document batch encoding to a worker thread."""
-    return await anyio.to_thread.run_sync(embed_bge_documents, list(texts), batch_size)
+    """Generate normalized 768-d document embeddings via async external HTTP or worker thread."""
+    if not isinstance(texts, (list, tuple)):
+        raise ValueError("texts must be a sequence of strings.")
+    if len(texts) == 0:
+        return []
+    cleaned = [_validate_non_empty_text(t) for t in texts]
+    if is_external_embedding_enabled():
+        return await _embed_external_async(cleaned, batch_size=batch_size)
+    return await anyio.to_thread.run_sync(embed_bge_documents, cleaned, batch_size)
 
 
 def vector_l2_norm(vector: Sequence[float]) -> float:

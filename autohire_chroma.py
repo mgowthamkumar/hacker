@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import chromadb
+# chromadb is imported lazily inside get_chroma_client() so Qdrant-only deployments never load ChromaDB.
 
 from autohire_embeddings import (
     BGE_DIMENSION,
@@ -26,6 +26,34 @@ from autohire_embeddings import (
     embed_minilm_documents,
     embed_minilm_query,
 )
+from autohire_vector_common import (
+    BGE_COLLECTION_KEY_MAP,
+    COLLECTION_JOBS_BGE,
+    COLLECTION_JOBS_BGE_SMALL,
+    COLLECTION_MINILM_LEGACY,
+    COLLECTION_RAG_BGE,
+    COLLECTION_RAG_BGE_SMALL,
+    COLLECTION_RESUMES_BGE,
+    COLLECTION_RESUMES_BGE_SMALL,
+    COLLECTION_SPECS,
+    CollectionSpec,
+    DEFAULT_BGE_JOB_MIN_SIMILARITY,
+    DEFAULT_BGE_MIN_SIMILARITY,
+    DEFAULT_JOB_TOP_K,
+    DEFAULT_MINILM_JOB_MIN_SIMILARITY,
+    DEFAULT_MINILM_MIN_SIMILARITY,
+    DEFAULT_RAG_TOP_K,
+    build_hybrid_job_query,
+    build_resume_chunk_records,
+    content_sha256,
+    dedup_signature,
+    default_min_similarity,
+    get_active_vector_store,
+    get_bge_collection_key_map,
+    rank_hybrid_job_matches,
+    sanitize_metadata,
+    validate_collection_vectors,
+)
 
 logger = logging.getLogger("autohire.chroma")
 if not logger.handlers:
@@ -33,63 +61,6 @@ if not logger.handlers:
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CHROMA_DIR = Path(os.getenv("AUTOHIRE_CHROMA_DIR", str(BASE_DIR / "chroma_db")))
-
-COLLECTION_MINILM_LEGACY = "autohire_minilm_v1"
-COLLECTION_RAG_BGE = "autohire_rag_bge_base_v1"
-COLLECTION_JOBS_BGE = "autohire_jobs_bge_base_v1"
-COLLECTION_RESUMES_BGE = "autohire_resumes_bge_base_v1"
-
-DEFAULT_RAG_TOP_K = max(1, int(os.getenv("AUTOHIRE_RAG_TOP_K", "5")))
-DEFAULT_BGE_MIN_SIMILARITY = float(os.getenv("AUTOHIRE_RAG_MIN_SIMILARITY", "0.50"))
-DEFAULT_MINILM_MIN_SIMILARITY = float(os.getenv("AUTOHIRE_MINILM_MIN_SIMILARITY", "0.25"))
-DEFAULT_JOB_TOP_K = max(1, int(os.getenv("AUTOHIRE_JOB_TOP_K", "6")))
-DEFAULT_BGE_JOB_MIN_SIMILARITY = float(os.getenv("AUTOHIRE_JOB_MIN_SIMILARITY", "0.48"))
-DEFAULT_MINILM_JOB_MIN_SIMILARITY = float(os.getenv("AUTOHIRE_MINILM_JOB_MIN_SIMILARITY", "0.22"))
-
-
-def default_min_similarity(backend: str, collection_key: str = "rag") -> float:
-    """Return benchmark-calibrated cosine similarity threshold for the selected model & task."""
-    is_bge = (backend or "bge").lower() == "bge"
-    if collection_key == "jobs":
-        return DEFAULT_BGE_JOB_MIN_SIMILARITY if is_bge else DEFAULT_MINILM_JOB_MIN_SIMILARITY
-    return DEFAULT_BGE_MIN_SIMILARITY if is_bge else DEFAULT_MINILM_MIN_SIMILARITY
-
-
-@dataclass(frozen=True)
-class CollectionSpec:
-    name: str
-    model_name: str
-    dimension: int
-    backend: str
-    space: str = "cosine"
-
-
-COLLECTION_SPECS: Dict[str, CollectionSpec] = {
-    COLLECTION_MINILM_LEGACY: CollectionSpec(
-        name=COLLECTION_MINILM_LEGACY,
-        model_name=MINILM_MODEL_NAME,
-        dimension=MINILM_DIMENSION,
-        backend="minilm",
-    ),
-    COLLECTION_RAG_BGE: CollectionSpec(
-        name=COLLECTION_RAG_BGE,
-        model_name=BGE_MODEL_NAME,
-        dimension=BGE_DIMENSION,
-        backend="bge",
-    ),
-    COLLECTION_JOBS_BGE: CollectionSpec(
-        name=COLLECTION_JOBS_BGE,
-        model_name=BGE_MODEL_NAME,
-        dimension=BGE_DIMENSION,
-        backend="bge",
-    ),
-    COLLECTION_RESUMES_BGE: CollectionSpec(
-        name=COLLECTION_RESUMES_BGE,
-        model_name=BGE_MODEL_NAME,
-        dimension=BGE_DIMENSION,
-        backend="bge",
-    ),
-}
 
 _CLIENT_LOCK = threading.RLock()
 _CLIENTS: Dict[str, Any] = {}
@@ -110,6 +81,8 @@ def get_chroma_client(persist_dir: Optional[str | Path] = None):
     with _CLIENT_LOCK:
         if resolved in _CLIENTS:
             return _CLIENTS[resolved]
+        import chromadb
+
         client = chromadb.PersistentClient(path=resolved)
         _CLIENTS[resolved] = client
         return client
@@ -164,6 +137,8 @@ def get_active_vector_backend(persist_dir: Optional[str | Path] = None) -> str:
     env_override = (os.getenv("AUTOHIRE_VECTOR_BACKEND") or "").strip().lower()
     if env_override in {"bge", "minilm"}:
         return env_override
+    if persist_dir is None and get_active_vector_store() == "qdrant":
+        return "bge"
     state = read_migration_state(persist_dir)
     if state.get("active_backend") == "bge" and state.get("verified") is True:
         return "bge"
@@ -213,36 +188,7 @@ def get_or_create_collection(collection_name: str, persist_dir: Optional[str | P
 
 
 def _validate_collection_vectors(collection_name: str, embeddings: Sequence[Sequence[float]]) -> None:
-    spec = COLLECTION_SPECS[collection_name]
-    for idx, vec in enumerate(embeddings):
-        if len(vec) != spec.dimension:
-            raise ValueError(
-                f"Refused to mix vector dimensions in '{collection_name}': item {idx} has {len(vec)} dims, "
-                f"expected {spec.dimension} ({spec.model_name})."
-            )
-
-
-def sanitize_metadata(raw_meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Coerce arbitrary metadata into ChromaDB-safe scalar types without storing secrets."""
-    forbidden_keys = {"password", "passwordhash", "passwordsalt", "token", "secret", "otp"}
-    cleaned: Dict[str, Any] = {}
-    for key, val in (raw_meta or {}).items():
-        if not key or str(key).lower() in forbidden_keys:
-            continue
-        k = str(key)
-        if val is None or isinstance(val, (str, int, float, bool)):
-            cleaned[k] = val
-        elif isinstance(val, (list, tuple, set)):
-            cleaned[k] = ", ".join(str(x) for x in val if x is not None)[:1000]
-        elif isinstance(val, dict):
-            cleaned[k] = json.dumps(val, ensure_ascii=False)[:1000]
-        else:
-            cleaned[k] = str(val)[:1000]
-    return cleaned
-
-
-def content_sha256(text: str) -> str:
-    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:24]
+    validate_collection_vectors(collection_name, embeddings)
 
 
 def upsert_records_with_embeddings(
@@ -376,7 +322,7 @@ def query_collection(
             continue
         text_str = str(doc_text or "")
         if deduplicate_content:
-            sig = content_sha256(re.sub(r"\s+", " ", text_str.lower()).strip()[:260])
+            sig = dedup_signature(text_str)
             if sig in seen_hashes:
                 continue
             seen_hashes.add(sig)
@@ -407,15 +353,22 @@ def retrieve_rag_context(
     backend_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Unified RAG retrieval supporting automatic BGE production routing or MiniLM rollback.
+    Unified RAG retrieval supporting automatic BGE production routing, opt-in Qdrant Cloud, or MiniLM rollback.
     collection_key: 'rag' | 'jobs' | 'resumes'
     """
     backend = (backend_override or get_active_vector_backend(persist_dir)).lower()
-    key_map = {
-        "rag": COLLECTION_RAG_BGE,
-        "jobs": COLLECTION_JOBS_BGE,
-        "resumes": COLLECTION_RESUMES_BGE,
-    }
+    if persist_dir is None and get_active_vector_store() == "qdrant" and backend == "bge":
+        from autohire_qdrant import retrieve_rag_context_qdrant
+
+        return retrieve_rag_context_qdrant(
+            query=query,
+            collection_key=collection_key,
+            top_k=top_k,
+            min_similarity=min_similarity,
+            category=category,
+        )
+
+    key_map = get_bge_collection_key_map()
     if collection_key not in key_map:
         raise ValueError(f"Unsupported collection_key '{collection_key}'.")
 
@@ -481,35 +434,32 @@ def index_resume_chunks_to_chroma(
     filename: str = "resume.pdf",
     persist_dir: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Embed validated resume chunks into the active resume ChromaDB collection cleanly."""
+    """Embed validated resume chunks into the active resume collection cleanly (Qdrant or Chroma)."""
     if not chunks:
         return {"indexed": 0, "skipped": 0, "collection": COLLECTION_RESUMES_BGE}
 
     backend = get_active_vector_backend(persist_dir)
-    target_collection = COLLECTION_RESUMES_BGE if backend == "bge" else COLLECTION_MINILM_LEGACY
-    owner_key = (email or candidate_name or filename or "candidate").strip().lower()
-    records: List[Dict[str, Any]] = []
-    for chunk in chunks:
-        content = str(chunk.get("content") or chunk.get("text") or "").strip()
-        if not content:
-            continue
-        cid = chunk.get("chunk_id") or f"chunk_{content_sha256(content)[:8]}"
-        doc_id = f"resume::{content_sha256(owner_key)[:10]}::{cid}"
-        records.append(
-            {
-                "id": doc_id,
-                "text": content,
-                "metadata": {
-                    "source_group": "resumes",
-                    "type": "resume_chunk",
-                    "candidate": candidate_name or "Candidate",
-                    "email": (email or "").strip().lower(),
-                    "domain": domain or "",
-                    "skills_csv": ", ".join(skills),
-                    "filename": filename,
-                },
-            }
+    if persist_dir is None and get_active_vector_store() == "qdrant" and backend == "bge":
+        from autohire_qdrant import index_resume_chunks_to_qdrant
+
+        return index_resume_chunks_to_qdrant(
+            chunks=chunks,
+            candidate_name=candidate_name,
+            email=email,
+            domain=domain,
+            skills=skills,
+            filename=filename,
         )
+
+    target_collection = get_bge_collection_key_map()["resumes"] if backend == "bge" else COLLECTION_MINILM_LEGACY
+    records = build_resume_chunk_records(
+        chunks=chunks,
+        candidate_name=candidate_name,
+        email=email,
+        domain=domain,
+        skills=skills,
+        filename=filename,
+    )
 
     stats = upsert_records_with_embeddings(
         target_collection,
@@ -540,40 +490,34 @@ def recommend_jobs_hybrid(
 ) -> Dict[str, Any]:
     """
     Combine structured candidate profile evidence (skills, education, projects, experience, domain)
-    with BGE semantic similarity over autohire_jobs_bge_base_v1 (or rollback collection).
+    with BGE semantic similarity over autohire_jobs_bge_base_v1 (Qdrant Cloud or persistent ChromaDB).
     """
     backend = get_active_vector_backend(persist_dir)
+    if persist_dir is None and get_active_vector_store() == "qdrant" and backend == "bge":
+        from autohire_qdrant import recommend_jobs_hybrid_qdrant
+
+        return recommend_jobs_hybrid_qdrant(
+            raw_text=raw_text,
+            domain_name=domain_name,
+            detected_skills=detected_skills,
+            company_skills=company_skills,
+            education=education,
+            projects=projects,
+            experience=experience,
+            top_k=top_k,
+            min_similarity=min_similarity,
+        )
+
     job_threshold = default_min_similarity(backend, "jobs") if min_similarity is None else float(min_similarity)
-    cand_skills_norm = {str(s).strip().lower() for s in detected_skills if str(s).strip()}
-    comp_skills_norm = {str(s).strip().lower() for s in company_skills if str(s).strip()}
-
-    def _summarize_items(items: Optional[Sequence[Any]], limit: int = 3) -> str:
-        if not items:
-            return ""
-        parts: List[str] = []
-        for it in list(items)[:limit]:
-            if isinstance(it, dict):
-                vals = [str(v) for k, v in it.items() if v and k not in {"confidence", "evidence"} and isinstance(v, (str, int))]
-                if vals:
-                    parts.append(" ".join(vals[:4]))
-            elif it:
-                parts.append(str(it))
-        return "; ".join(parts)
-
-    edu_text = _summarize_items(education, 2)
-    proj_text = _summarize_items(projects, 3)
-    exp_text = _summarize_items(experience, 3)
-
-    query_parts = [
-        f"Domain: {domain_name}" if domain_name else "",
-        f"Technical Skills: {', '.join(sorted(cand_skills_norm))}" if cand_skills_norm else "",
-        f"Target Skills: {', '.join(sorted(comp_skills_norm))}" if comp_skills_norm else "",
-        f"Education: {edu_text}" if edu_text else "",
-        f"Projects: {proj_text}" if proj_text else "",
-        f"Experience: {exp_text}" if exp_text else "",
-        f"Resume Summary: {(raw_text or '').strip()[:900]}" if (raw_text or "").strip() else "",
-    ]
-    semantic_query = "\n".join(p for p in query_parts if p).strip()
+    semantic_query = build_hybrid_job_query(
+        raw_text=raw_text,
+        domain_name=domain_name,
+        detected_skills=detected_skills,
+        company_skills=company_skills,
+        education=education,
+        projects=projects,
+        experience=experience,
+    )
     if not semantic_query:
         return {"backend": get_active_vector_backend(persist_dir), "matches": []}
 
@@ -585,75 +529,19 @@ def recommend_jobs_hybrid(
         persist_dir=persist_dir,
         backend_override=backend,
     )
-
-    ranked: List[Dict[str, Any]] = []
-    seen_titles = set()
-    for match in retrieval["matches"]:
-        meta = match["metadata"]
-        title = str(meta.get("title") or "").strip()
-        company = str(meta.get("company") or meta.get("organization") or "").strip()
-        dedup_key = f"{title.lower()}::{company.lower()}"
-        if not title or dedup_key in seen_titles:
-            continue
-        seen_titles.add(dedup_key)
-
-        req_skills_raw = [
-            s.strip().lower()
-            for s in str(meta.get("skills_csv") or "").split(",")
-            if s.strip()
-        ]
-        req_set = set(req_skills_raw)
-        matched = sorted(cand_skills_norm & req_set)
-        target_matched = sorted(comp_skills_norm & req_set)
-        missing = sorted(req_set - cand_skills_norm)
-
-        skill_ratio = (len(matched) / len(req_set)) if req_set else 0.0
-        target_bonus = min(0.15, len(target_matched) * 0.05)
-        domain_bonus = 0.12 if (domain_name and domain_name.split("&")[0].strip().lower() in str(meta.get("domain") or meta.get("category") or "").lower()) else 0.0
-
-        sem_score = float(match["similarity"])
-        # Guardrail: prevent pure semantic score without any skill or domain signal from ranking high
-        has_structured_anchor = bool(matched or target_matched or domain_bonus > 0)
-        if req_set and not has_structured_anchor and sem_score < 0.68:
-            continue
-
-        hybrid_score_float = min(
-            1.0,
-            (sem_score * 0.55) + (skill_ratio * 0.35) + target_bonus + domain_bonus,
-        )
-        match_score = int(round(hybrid_score_float * 100))
-
-        reason_bits = [f"Semantic relevance {round(sem_score * 100)}%"]
-        if matched:
-            reason_bits.append(f"Matched skills: {', '.join(matched[:4])}")
-        if missing:
-            reason_bits.append(f"Key gaps: {', '.join(missing[:3])}")
-
-        ranked.append(
-            {
-                "id": match["id"],
-                "title": title,
-                "company": company or "Employer",
-                "category": meta.get("category") or "General",
-                "type": meta.get("type") or "job",
-                "location": meta.get("location") or "Remote",
-                "apply_url": meta.get("apply_url") or "",
-                "match_score": match_score,
-                "semantic_score": round(sem_score * 100, 1),
-                "skill_match_score": round(skill_ratio * 100, 1),
-                "matched_skills": matched,
-                "missing_skills": missing[:4],
-                "reason": " | ".join(reason_bits),
-            }
-        )
-
-    ranked.sort(key=lambda item: (-item["match_score"], -item["semantic_score"], item["title"]))
+    ranked = rank_hybrid_job_matches(
+        matches=retrieval["matches"],
+        domain_name=domain_name,
+        detected_skills=detected_skills,
+        company_skills=company_skills,
+        top_k=top_k,
+    )
     return {
         "backend": retrieval["backend"],
         "collection": retrieval["collection"],
         "embedding_model": retrieval["embedding_model"],
         "embedding_dimension": retrieval["embedding_dimension"],
-        "matches": ranked[:top_k],
+        "matches": ranked,
     }
 
 

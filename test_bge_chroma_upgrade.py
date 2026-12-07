@@ -289,6 +289,7 @@ class ChromaDBIsolationAndMigrationTests(unittest.TestCase):
             "AUTOHIRE_DATA_DIR": str(vol_dir),
             "AUTOHIRE_CHROMA_DIR": str(chroma_dir),
             "AUTOHIRE_PRELOAD_MODEL": "false",
+            "AUTOHIRE_DB_BACKEND": "json",
         }
         subprocess.run([sys.executable, "-c", boot1], env=env, capture_output=True, text=True, check=True)
         p2 = subprocess.run([sys.executable, "-c", boot2], env=env, capture_output=True, text=True, check=True)

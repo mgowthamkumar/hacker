@@ -13,6 +13,8 @@ from autohire_embeddings import (
     MINILM_MODEL_NAME,
     embed_bge_documents,
     embed_minilm_documents,
+    get_active_bge_dimension,
+    get_active_bge_model_name,
     vector_l2_norm,
 )
 
@@ -363,8 +365,8 @@ def parse_and_embed_resume(
         )
 
     active_backend = get_active_vector_backend()
-    active_model_name = BGE_MODEL_NAME if active_backend == "bge" else MINILM_MODEL_NAME
-    vector_dimension = BGE_DIMENSION if active_backend == "bge" else MINILM_DIMENSION
+    active_model_name = get_active_bge_model_name() if active_backend == "bge" else MINILM_MODEL_NAME
+    vector_dimension = get_active_bge_dimension() if active_backend == "bge" else MINILM_DIMENSION
     vector_norm = 0.0
     embeddings_generated = False
 
