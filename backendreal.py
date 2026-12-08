@@ -106,7 +106,7 @@ def _use_sql_db() -> bool:
 
 
 def _bootstrap_persistent_storage() -> None:
-    """Seed empty persistent Railway volume (/app/data) once without overwriting existing data."""
+    """Seed persistent data directory (/app/data or local dir) once without overwriting existing data."""
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -263,11 +263,45 @@ async def redis_rate_limit_middleware(request: Request, call_next):
         response.headers[hk] = hv
     return response
 
-# Allow your HTML file to communicate with this Python server
+def _resolve_cors_settings() -> tuple[list[str], str | None, bool]:
+    """Resolve CORS origins for Vercel frontend, local dev, and Render deployments."""
+    raw_origins = (os.getenv("CORS_ORIGINS") or "").strip()
+    frontend_url = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+    origins: list[str] = []
+    if raw_origins:
+        for item in raw_origins.split(","):
+            cleaned = item.strip().rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+    if frontend_url and frontend_url not in origins:
+        origins.append(frontend_url)
+    origin_regex = (os.getenv("CORS_ORIGIN_REGEX") or "").strip() or None
+    if not origins or "*" in origins:
+        return ["*"], origin_regex, False
+    for local_origin in (
+        "http://127.0.0.1:8800",
+        "http://localhost:8800",
+        "http://127.0.0.1:5501",
+        "http://localhost:5501",
+        "http://127.0.0.1:5500",
+        "http://localhost:5500",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ):
+        if local_origin not in origins:
+            origins.append(local_origin)
+    allow_creds = os.getenv("CORS_ALLOW_CREDENTIALS", "true").lower() in {"1", "true", "yes"}
+    return origins, origin_regex, allow_creds
+
+
+_CORS_ORIGINS, _CORS_ORIGIN_REGEX, _CORS_ALLOW_CREDENTIALS = _resolve_cors_settings()
+
+# Allow your HTML file and Vercel frontend to communicate with this Python server
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=False,
+    allow_origins=_CORS_ORIGINS,
+    allow_origin_regex=_CORS_ORIGIN_REGEX,
+    allow_credentials=_CORS_ALLOW_CREDENTIALS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -276,9 +310,19 @@ ADZUNA_APP_ID = "d1f4b68d"
 ADZUNA_APP_KEY = "e5ffc11dd8e1b50c11a3b48cfa7149b7"
 COUNTRY_CODE = "in"
 
-# Deployed backend URLs (Railway & Vercel) — used as external service endpoints
-RAILWAY_BACKEND_URL = os.getenv("RAILWAY_BACKEND_URL", "https://hacker-production-c3c633b9.up.railway.app")
-EXTERNAL_BACKEND_URL = os.getenv("EXTERNAL_BACKEND_URL", RAILWAY_BACKEND_URL)
+
+def resolve_external_backend_url() -> str:
+    """Resolve externally reachable backend URL configured for Render deployments."""
+    for env_key in ("RENDER_BACKEND_URL", "RENDER_EXTERNAL_URL", "EXTERNAL_BACKEND_URL", "BACKEND_URL"):
+        value = (os.getenv(env_key) or "").strip().rstrip("/")
+        if value:
+            return value
+    return ""
+
+
+# Deployed Render backend URL (set RENDER_BACKEND_URL / EXTERNAL_BACKEND_URL in Render or env)
+RENDER_BACKEND_URL = resolve_external_backend_url()
+EXTERNAL_BACKEND_URL = RENDER_BACKEND_URL
 
 COMPANY_CAREER_LINKS = [
     ("Google", "https://careers.google.com/"),
@@ -496,6 +540,13 @@ async def backendreal_health():
 
     return {
         "status": "healthy",
+        "platform": os.getenv("AUTOHIRE_PLATFORM", "Render" if os.getenv("RENDER") else "local"),
+        "render": {
+            "detected": bool(os.getenv("RENDER")),
+            "service_name": os.getenv("RENDER_SERVICE_NAME"),
+            "external_url": os.getenv("RENDER_EXTERNAL_URL") or RENDER_BACKEND_URL or None,
+            "workers": int(os.getenv("WEB_CONCURRENCY", "1") or "1"),
+        },
         "vector_store": vector_store,
         "active_vector_backend": backend,
         "embedding_model": get_active_bge_model_name() if backend == "bge" else MINILM_MODEL_NAME,
@@ -507,7 +558,11 @@ async def backendreal_health():
         "database": db_status,
         "redis": redis_status,
         "qdrant": qdrant_status,
-        "chroma": get_chroma_health(),
+        "chroma": (
+            {"active": False, "persist_dir": str(_resolve_dir()), "active_backend": backend}
+            if vector_store == "qdrant"
+            else get_chroma_health()
+        ),
     }
 
 
@@ -2238,12 +2293,30 @@ def serve_static_file(file_path: str):
     raise HTTPException(status_code=404, detail=f"File {file_path} not found")
 
 
+def resolve_server_bind() -> tuple[str, int]:
+    """Resolve host and port dynamically for Render ($PORT on 0.0.0.0) and local development."""
+    port_raw = (os.getenv("PORT") or "5501").strip()
+    try:
+        port = int(port_raw)
+    except ValueError:
+        port = 5501
+    explicit_host = (os.getenv("HOST") or "").strip()
+    if explicit_host:
+        host = explicit_host
+    elif os.getenv("RENDER") or os.getenv("PORT"):
+        host = "0.0.0.0"
+    else:
+        host = "127.0.0.1"
+    return host, port
+
+
 if __name__ == "__main__":
     import uvicorn
 
+    bind_host, bind_port = resolve_server_bind()
     uvicorn.run(
         app,
-        host=os.getenv("HOST", "127.0.0.1"),
-        port=int(os.getenv("PORT", "5501")),
+        host=bind_host,
+        port=bind_port,
         log_level="info",
     )

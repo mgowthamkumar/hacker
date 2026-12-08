@@ -1,4 +1,4 @@
-"""Shared singleton and Hugging Face InferenceClient embedding service for AutoHire AI."""
+"""Shared singleton, Hugging Face InferenceClient, and Cloudflare Workers AI embedding service for AutoHire AI."""
 
 from __future__ import annotations
 
@@ -23,13 +23,23 @@ import numpy as np
 logger = logging.getLogger("autohire.embeddings")
 if not logger.handlers:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+# Prevent httpx/httpcore INFO logs from emitting URLs containing Cloudflare Account IDs
+for _noisy_logger in ("httpx", "httpcore"):
+    _lg = logging.getLogger(_noisy_logger)
+    if _lg.level == logging.NOTSET or _lg.level < logging.WARNING:
+        _lg.setLevel(logging.WARNING)
 
 BGE_BASE_MODEL_NAME = "BAAI/bge-base-en-v1.5"
 BGE_SMALL_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+CLOUDFLARE_BGE_SMALL_MODEL_NAME = "@cf/baai/bge-small-en-v1.5"
+CLOUDFLARE_BGE_BASE_MODEL_NAME = "@cf/baai/bge-base-en-v1.5"
+DEFAULT_CLOUDFLARE_BASE_URL = "https://api.cloudflare.com/client/v4"
 KNOWN_MODEL_DIMENSIONS: Dict[str, int] = {
     "BAAI/bge-base-en-v1.5": 768,
     "BAAI/bge-small-en-v1.5": 384,
     "BAAI/bge-large-en-v1.5": 1024,
+    "@cf/baai/bge-small-en-v1.5": 384,
+    "@cf/baai/bge-base-en-v1.5": 768,
     "sentence-transformers/all-MiniLM-L6-v2": 384,
     "all-MiniLM-L6-v2": 384,
 }
@@ -60,6 +70,7 @@ _VALID_PROVIDERS = {
     "huggingface",
     "tei",
     "openai_compatible",
+    "cloudflare",
 }
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
@@ -305,6 +316,48 @@ def get_hf_embedding_model() -> str:
     return (os.getenv("AUTOHIRE_EMBEDDING_MODEL") or BGE_BASE_MODEL_NAME).strip()
 
 
+def get_cloudflare_embedding_model() -> str:
+    """Return Cloudflare Workers AI BGE model configured via CLOUDFLARE_EMBEDDING_MODEL (default: @cf/baai/bge-small-en-v1.5)."""
+    explicit = (os.getenv("CLOUDFLARE_EMBEDDING_MODEL") or "").strip()
+    if explicit:
+        return explicit
+    return CLOUDFLARE_BGE_SMALL_MODEL_NAME
+
+
+def get_cloudflare_pooling() -> str:
+    """Return configured Cloudflare pooling mode ('cls' default to match BGE-small, or 'mean'/'default')."""
+    raw = (os.getenv("CLOUDFLARE_EMBEDDING_POOLING") or "cls").strip().lower()
+    if raw not in {"cls", "mean", "default"}:
+        raise ValueError(f"Unsupported CLOUDFLARE_EMBEDDING_POOLING '{raw}'. Expected 'cls', 'mean', or 'default'.")
+    return raw
+
+
+def _resolve_cloudflare_credentials() -> Tuple[str, str]:
+    account_id = (os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    api_token = (os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+    return account_id, api_token
+
+
+def is_cloudflare_account_id_valid(account_id: Optional[str] = None) -> bool:
+    aid = (account_id if account_id is not None else _resolve_cloudflare_credentials()[0]).strip()
+    return bool(re.fullmatch(r"[0-9a-fA-F]{32}", aid))
+
+
+def _truncate_for_bge_tokens(text: str, max_chars: Optional[int] = None) -> str:
+    """Clamp long passages cleanly on whitespace boundaries within BGE's 512-token context budget (~1800 chars)."""
+    try:
+        limit = max_chars if max_chars is not None else max(256, int(os.getenv("AUTOHIRE_CF_MAX_CHARS", "1800")))
+    except ValueError:
+        limit = 1800
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    last_space = cut.rfind(" ")
+    if last_space > int(limit * 0.65):
+        cut = cut[:last_space]
+    return cut.strip() or text[:limit]
+
+
 def get_model_dimension(model_name: str) -> int:
     """Resolve strict expected vector dimension for the configured embedding model."""
     clean = (model_name or "").strip()
@@ -320,8 +373,11 @@ def get_model_dimension(model_name: str) -> int:
 
 
 def get_active_bge_model_name() -> str:
-    """Return active BGE model ID strictly preserving model selection without silent fallback."""
-    if is_external_embedding_enabled():
+    """Return active BGE model ID strictly preserving provider/model selection without silent fallback."""
+    provider = get_embedding_provider()
+    if provider == "cloudflare":
+        return get_cloudflare_embedding_model()
+    if provider != "local":
         return get_hf_embedding_model()
     return (os.getenv("AUTOHIRE_EMBEDDING_MODEL") or BGE_MODEL_NAME).strip()
 
@@ -336,6 +392,12 @@ def _resolve_external_endpoint(provider: Optional[str] = None, model_name: Optio
     explicit = (os.getenv("AUTOHIRE_BGE_API_URL") or "").strip()
     if explicit:
         return explicit
+    if prov == "cloudflare":
+        account_id, _ = _resolve_cloudflare_credentials()
+        cf_base = (os.getenv("CLOUDFLARE_AI_BASE_URL") or DEFAULT_CLOUDFLARE_BASE_URL).strip().rstrip("/")
+        target_model = model_name or get_cloudflare_embedding_model()
+        aid_segment = account_id or "<CLOUDFLARE_ACCOUNT_ID>"
+        return f"{cf_base}/accounts/{aid_segment}/ai/run/{target_model}"
     if prov == "openai_compatible":
         return DEFAULT_OPENAI_ROUTER_ENDPOINT
     target_model = model_name or get_active_bge_model_name()
@@ -346,14 +408,20 @@ def _resolve_external_endpoint(provider: Optional[str] = None, model_name: Optio
 def _sanitize_endpoint_for_telemetry(endpoint: str) -> str:
     try:
         parsed = urlsplit(endpoint)
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme and parsed.netloc else endpoint
+        path = re.sub(r"/accounts/[^/]+/", "/accounts/***/", parsed.path)
+        return f"{parsed.scheme}://{parsed.netloc}{path}" if parsed.scheme and parsed.netloc else re.sub(r"/accounts/[^/]+/", "/accounts/***/", endpoint)
     except Exception:
-        return endpoint
+        return re.sub(r"/accounts/[^/]+/", "/accounts/***/", str(endpoint or ""))
 
 
 def _sanitize_error_message(msg: str) -> str:
     clean = re.sub(r"hf_[A-Za-z0-9]{10,}", "hf_***", str(msg or ""))
     clean = re.sub(r"Bearer\s+\S+", "Bearer ***", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"/accounts/[^/\s]+/", "/accounts/***/", clean)
+    for env_key in ("HF_TOKEN", "AUTOHIRE_BGE_API_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"):
+        secret = (os.getenv(env_key) or "").strip()
+        if secret and len(secret) >= 6:
+            clean = clean.replace(secret, "***")
     return clean[:260]
 
 
@@ -416,6 +484,54 @@ def _build_external_headers(api_key: str) -> Dict[str, str]:
     return headers
 
 
+def _build_cloudflare_payload(items: Sequence[str]) -> Dict[str, Any]:
+    clamped = [_truncate_for_bge_tokens(item) for item in items]
+    payload: Dict[str, Any] = {"text": clamped}
+    pooling = get_cloudflare_pooling()
+    if pooling in {"cls", "mean"}:
+        payload["pooling"] = pooling
+    return payload
+
+
+def _parse_cloudflare_response(data: Any, expected_count: int, expected_dim: int = 384) -> List[List[float]]:
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected Cloudflare JSON object response, got {type(data).__name__}.")
+    if data.get("errors"):
+        first = data["errors"][0] if isinstance(data["errors"], list) and data["errors"] else data["errors"]
+        code = first.get("code") if isinstance(first, dict) else None
+        msg = first.get("message") if isinstance(first, dict) else str(first)
+        code_hint = f" (code {code})" if code is not None else ""
+        raise RuntimeError(f"Cloudflare Workers AI API error{code_hint}: {_sanitize_error_message(str(msg))}")
+    if data.get("success") is False:
+        raise RuntimeError("Cloudflare Workers AI request returned success=false.")
+
+    result = data.get("result")
+    if not isinstance(result, dict):
+        raise ValueError("Cloudflare Workers AI response missing 'result' object.")
+
+    shape = result.get("shape")
+    if shape is not None:
+        if not isinstance(shape, list) or len(shape) != 2 or not all(isinstance(x, int) for x in shape):
+            raise ValueError(f"Cloudflare Workers AI returned invalid 'shape' metadata: {shape!r}.")
+        if shape[0] != expected_count or shape[1] != expected_dim:
+            raise ValueError(
+                f"Cloudflare Workers AI returned shape {shape}, expected [{expected_count}, {expected_dim}]."
+            )
+
+    raw_vectors = result.get("data")
+    if not isinstance(raw_vectors, list):
+        raise ValueError("Cloudflare Workers AI response 'result' missing 'data' embedding matrix.")
+
+    arr = np.asarray(raw_vectors, dtype=np.float32)
+    if arr.ndim == 3:
+        raise ValueError("Cloudflare endpoint returned unpooled 3D token embeddings; expected pooled 2D vectors.")
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D embedding matrix from Cloudflare Workers AI, got shape {arr.shape}.")
+    if arr.shape[0] != expected_count:
+        raise ValueError(f"Expected {expected_count} embeddings from Cloudflare Workers AI, got {arr.shape[0]}.")
+    return _validate_vectors(arr, expected_dim, expect_normalized=True)
+
+
 def _parse_external_response(data: Any, expected_count: int, expected_dim: Optional[int] = None) -> List[List[float]]:
     target_dim = expected_dim or get_active_bge_dimension()
     if isinstance(data, dict):
@@ -465,33 +581,56 @@ def _compute_retry_delay(attempt: int, retry_after_header: Optional[str] = None)
     return min(10.0, _external_retry_backoff() * (2 ** attempt))
 
 
-def _raise_for_status_code(status_code: int, detail: str, endpoint: str, model_name: str = "") -> None:
+def _raise_for_status_code(
+    status_code: int,
+    detail: str,
+    endpoint: str,
+    model_name: str = "",
+    provider: str = "hf-inference",
+) -> None:
     safe_url = _sanitize_endpoint_for_telemetry(endpoint)
     safe_detail = _sanitize_error_message(detail)
     model_hint = f" for model '{model_name}'" if model_name else ""
+    is_cf = provider == "cloudflare" or "api.cloudflare.com" in endpoint.lower()
+    svc = "Cloudflare Workers AI" if is_cf else "Hugging Face"
     if status_code == 401:
-        raise RuntimeError(f"Hugging Face authentication failed (HTTP 401){model_hint} at {safe_url}.")
+        raise RuntimeError(f"{svc} authentication failed (HTTP 401){model_hint} at {safe_url}.")
     if status_code == 402:
-        raise RuntimeError(
-            f"Hugging Face Inference Provider returned HTTP 402 (pre-paid credits or PRO tier required){model_hint} at {safe_url}."
-        )
+        hint = "quota/payment required" if is_cf else "pre-paid credits or PRO tier required"
+        raise RuntimeError(f"{svc} returned HTTP 402 ({hint}){model_hint} at {safe_url}.")
     if status_code == 403:
-        raise RuntimeError(f"Hugging Face inference access forbidden (HTTP 403){model_hint} at {safe_url}.")
+        raise RuntimeError(f"{svc} inference access forbidden (HTTP 403){model_hint} at {safe_url}.")
     if status_code == 404:
-        raise RuntimeError(f"Hugging Face model or provider not found (HTTP 404){model_hint} at {safe_url}.")
+        extra = " Check 32-hex CLOUDFLARE_ACCOUNT_ID and model ID." if is_cf else ""
+        detail_hint = f" ({safe_detail})" if safe_detail else ""
+        raise RuntimeError(f"{svc} model or route not found (HTTP 404){model_hint} at {safe_url}{detail_hint}.{extra}")
     suffix = f": {safe_detail}" if safe_detail else ""
     raise RuntimeError(f"External embedding inference failed with HTTP {status_code}{model_hint} at {safe_url}{suffix}")
 
 
-def _raise_for_http_error(resp: httpx.Response, endpoint: str) -> None:
+def _raise_for_http_error(
+    resp: httpx.Response,
+    endpoint: str,
+    model_name: str = "",
+    provider: str = "hf-inference",
+) -> None:
     detail = ""
     try:
         body = resp.json()
-        if isinstance(body, dict) and body.get("error"):
-            detail = str(body["error"])[:200]
+        if isinstance(body, dict):
+            if body.get("error"):
+                detail = str(body["error"])[:200]
+            elif isinstance(body.get("errors"), list) and body["errors"]:
+                first = body["errors"][0]
+                if isinstance(first, dict):
+                    code = first.get("code")
+                    msg = first.get("message") or ""
+                    detail = f"code={code} {msg}".strip()[:200] if code is not None else str(msg)[:200]
+                else:
+                    detail = str(first)[:200]
     except Exception:
         detail = (resp.text or "")[:200]
-    _raise_for_status_code(resp.status_code, detail, endpoint)
+    _raise_for_status_code(resp.status_code, detail, endpoint, model_name=model_name, provider=provider)
 
 
 def _get_sync_http_client() -> httpx.Client:
@@ -608,13 +747,23 @@ def _prepare_external_config():
     hf_provider = get_hf_provider()
     explicit_url = (os.getenv("AUTOHIRE_BGE_API_URL") or "").strip()
     endpoint = _resolve_external_endpoint(provider, model_name=model_name)
+    if provider == "cloudflare":
+        account_id, api_token = _resolve_cloudflare_credentials()
+        if not account_id or not api_token:
+            raise RuntimeError(
+                "External Cloudflare Workers AI embedding requested without CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN; "
+                "set both in backend environment."
+            )
+        return provider, "", model_name, expected_dim, explicit_url, endpoint, api_token, "cloudflare"
+
     api_key = _resolve_external_api_key()
     use_openai = _is_openai_embeddings_endpoint(endpoint, provider)
     if not api_key and ("router.huggingface.co" in endpoint or not explicit_url):
         raise RuntimeError(
             "External Hugging Face embedding requested without HF_TOKEN; set HF_TOKEN in backend environment."
         )
-    return provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, use_openai
+    transport_kind = "openai" if use_openai else "hf"
+    return provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, transport_kind
 
 
 def _handle_hf_exception(
@@ -656,7 +805,7 @@ def _embed_external_sync(items: Sequence[str], batch_size: int) -> List[List[flo
         return []
     effective_batch = max(1, min(32, int(batch_size or DEFAULT_BATCH_SIZE)))
     max_retries = _external_max_retries()
-    provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, use_openai = _prepare_external_config()
+    provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, transport_kind = _prepare_external_config()
     results: List[List[float]] = []
 
     for start in range(0, len(items), effective_batch):
@@ -665,19 +814,27 @@ def _embed_external_sync(items: Sequence[str], batch_size: int) -> List[List[flo
 
         for attempt in range(max_retries + 1):
             try:
-                if use_openai:
+                if transport_kind in {"cloudflare", "openai"}:
                     headers = _build_external_headers(api_key)
-                    payload = _build_external_payload(chunk, endpoint, provider, model_name=model_name)
+                    payload = (
+                        _build_cloudflare_payload(chunk)
+                        if transport_kind == "cloudflare"
+                        else _build_external_payload(chunk, endpoint, provider, model_name=model_name)
+                    )
                     with _EXTERNAL_SYNC_SEMAPHORE:
                         resp = _get_sync_http_client().post(endpoint, headers=headers, json=payload)
                     if resp.status_code in _RETRYABLE_STATUS_CODES:
                         if attempt < max_retries:
                             time.sleep(_compute_retry_delay(attempt, resp.headers.get("Retry-After")))
                             continue
-                        _raise_for_http_error(resp, endpoint)
+                        _raise_for_http_error(resp, endpoint, model_name=model_name, provider=provider)
                     if resp.status_code >= 400:
-                        _raise_for_http_error(resp, endpoint)
-                    vectors = _parse_external_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                        _raise_for_http_error(resp, endpoint, model_name=model_name, provider=provider)
+                    vectors = (
+                        _parse_cloudflare_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                        if transport_kind == "cloudflare"
+                        else _parse_external_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                    )
                 else:
                     client = _get_hf_inference_client(
                         model_name=model_name,
@@ -700,6 +857,9 @@ def _embed_external_sync(items: Sequence[str], batch_size: int) -> List[List[flo
                 _record_external_status(None, msg, False)
                 raise RuntimeError(msg) from exc
             except Exception as exc:
+                if transport_kind in {"cloudflare", "openai"}:
+                    _record_external_status(None, str(exc), False)
+                    raise
                 try:
                     delay = _handle_hf_exception(exc, attempt, max_retries, endpoint, model_name)
                 except Exception as handled_exc:
@@ -719,7 +879,7 @@ async def _embed_external_async(items: Sequence[str], batch_size: int) -> List[L
         return []
     effective_batch = max(1, min(32, int(batch_size or DEFAULT_BATCH_SIZE)))
     max_retries = _external_max_retries()
-    provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, use_openai = _prepare_external_config()
+    provider, hf_provider, model_name, expected_dim, explicit_url, endpoint, api_key, transport_kind = _prepare_external_config()
     results: List[List[float]] = []
 
     for start in range(0, len(items), effective_batch):
@@ -728,19 +888,27 @@ async def _embed_external_async(items: Sequence[str], batch_size: int) -> List[L
 
         for attempt in range(max_retries + 1):
             try:
-                if use_openai:
+                if transport_kind in {"cloudflare", "openai"}:
                     headers = _build_external_headers(api_key)
-                    payload = _build_external_payload(chunk, endpoint, provider, model_name=model_name)
+                    payload = (
+                        _build_cloudflare_payload(chunk)
+                        if transport_kind == "cloudflare"
+                        else _build_external_payload(chunk, endpoint, provider, model_name=model_name)
+                    )
                     client = _get_async_http_client()
                     resp = await client.post(endpoint, headers=headers, json=payload)
                     if resp.status_code in _RETRYABLE_STATUS_CODES:
                         if attempt < max_retries:
                             await anyio.sleep(_compute_retry_delay(attempt, resp.headers.get("Retry-After")))
                             continue
-                        _raise_for_http_error(resp, endpoint)
+                        _raise_for_http_error(resp, endpoint, model_name=model_name, provider=provider)
                     if resp.status_code >= 400:
-                        _raise_for_http_error(resp, endpoint)
-                    vectors = _parse_external_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                        _raise_for_http_error(resp, endpoint, model_name=model_name, provider=provider)
+                    vectors = (
+                        _parse_cloudflare_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                        if transport_kind == "cloudflare"
+                        else _parse_external_response(resp.json(), expected_count=len(chunk), expected_dim=expected_dim)
+                    )
                 else:
                     client = _get_async_hf_inference_client(
                         model_name=model_name,
@@ -762,6 +930,9 @@ async def _embed_external_async(items: Sequence[str], batch_size: int) -> List[L
                 _record_external_status(None, msg, False)
                 raise RuntimeError(msg) from exc
             except Exception as exc:
+                if transport_kind in {"cloudflare", "openai"}:
+                    _record_external_status(None, str(exc), False)
+                    raise
                 try:
                     delay = _handle_hf_exception(exc, attempt, max_retries, endpoint, model_name)
                 except Exception as handled_exc:
@@ -795,12 +966,55 @@ def verify_hf_authentication() -> Dict[str, Any]:
         return {"authenticated": False, "error": _sanitize_error_message(str(exc))}
 
 
+def verify_cloudflare_authentication() -> Dict[str, Any]:
+    """Verify CLOUDFLARE_API_TOKEN and 32-hex CLOUDFLARE_ACCOUNT_ID format without exposing credentials."""
+    account_id, api_token = _resolve_cloudflare_credentials()
+    aid_valid_format = is_cloudflare_account_id_valid(account_id)
+    if not account_id or not api_token:
+        return {
+            "authenticated": False,
+            "account_id_set": bool(account_id),
+            "account_id_valid_format": aid_valid_format,
+            "api_token_set": bool(api_token),
+            "error": "CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN not configured",
+        }
+    cf_base = (os.getenv("CLOUDFLARE_AI_BASE_URL") or DEFAULT_CLOUDFLARE_BASE_URL).strip().rstrip("/")
+    try:
+        resp = _get_sync_http_client().get(
+            f"{cf_base}/user/tokens/verify",
+            headers=_build_external_headers(api_token),
+        )
+        body = resp.json() if resp.headers.get("content-type", "").lower().startswith("application/json") else {}
+        ok = resp.status_code == 200 and bool(isinstance(body, dict) and body.get("success", False))
+        return {
+            "authenticated": ok,
+            "status_code": resp.status_code,
+            "account_id_set": True,
+            "account_id_valid_format": aid_valid_format,
+            "api_token_set": True,
+            "error": None if (ok and aid_valid_format) else (
+                "CLOUDFLARE_ACCOUNT_ID is not a 32-character hexadecimal Cloudflare Account ID"
+                if ok and not aid_valid_format
+                else f"HTTP {resp.status_code}"
+            ),
+        }
+    except Exception as exc:
+        return {
+            "authenticated": False,
+            "account_id_set": True,
+            "account_id_valid_format": aid_valid_format,
+            "api_token_set": True,
+            "error": _sanitize_error_message(str(exc)),
+        }
+
+
 def warmup_external_bge() -> Dict[str, Any]:
     """Validate external BGE inference with a tiny probe without loading torch or SentenceTransformer."""
     vec = embed_bge_query("software engineering warmup")
+    prov = get_embedding_provider()
     return {
-        "provider": get_embedding_provider(),
-        "hf_provider": get_hf_provider(),
+        "provider": prov,
+        "hf_provider": None if prov == "cloudflare" else get_hf_provider(),
         "model": get_active_bge_model_name(),
         "endpoint": _sanitize_endpoint_for_telemetry(_resolve_external_endpoint()),
         "dimension": len(vec),
@@ -820,13 +1034,20 @@ class _ExternalBGEHandle:
 
 
 def get_bge_model():
-    """Return the shared singleton SentenceTransformer or lightweight HF InferenceClient descriptor."""
+    """Return the shared singleton SentenceTransformer or lightweight external provider descriptor."""
     if is_external_embedding_enabled():
         provider = get_embedding_provider()
         model_name = get_active_bge_model_name()
         dimension = get_model_dimension(model_name)
         endpoint = _resolve_external_endpoint(provider, model_name=model_name)
-        if not _resolve_external_api_key() and "router.huggingface.co" in endpoint:
+        if provider == "cloudflare":
+            aid, tok = _resolve_cloudflare_credentials()
+            if not aid or not tok:
+                raise RuntimeError(
+                    "External Cloudflare Workers AI embedding requested without CLOUDFLARE_ACCOUNT_ID and "
+                    "CLOUDFLARE_API_TOKEN; set both in backend environment."
+                )
+        elif not _resolve_external_api_key() and "router.huggingface.co" in endpoint:
             raise RuntimeError(
                 "External Hugging Face embedding requested without HF_TOKEN; set HF_TOKEN in backend environment."
             )
@@ -840,20 +1061,24 @@ def get_minilm_model():
 
 
 def get_embedding_readiness() -> Dict[str, Any]:
-    """Return readiness, caching, load timing, external HF InferenceClient state, and memory telemetry."""
+    """Return readiness, caching, load timing, external embedding client state, and memory telemetry."""
     status = _MANAGER.status()
     provider = get_embedding_provider()
     active_model = get_active_bge_model_name()
     active_dim = get_model_dimension(active_model)
     endpoint = _resolve_external_endpoint(provider, model_name=active_model)
-    api_key_set = bool(_resolve_external_api_key())
-    external_configured = provider != "local" and (api_key_set or "router.huggingface.co" not in endpoint)
+    if provider == "cloudflare":
+        aid, tok = _resolve_cloudflare_credentials()
+        external_configured = bool(aid and tok)
+    else:
+        api_key_set = bool(_resolve_external_api_key())
+        external_configured = provider != "local" and (api_key_set or "router.huggingface.co" not in endpoint)
     with _EXTERNAL_STATE_LOCK:
         ext_snapshot = dict(_EXTERNAL_STATE)
     status.update(
         {
             "provider": provider,
-            "hf_provider": get_hf_provider() if provider != "local" else None,
+            "hf_provider": get_hf_provider() if provider not in {"local", "cloudflare"} else None,
             "primary_model": active_model,
             "primary_dimension": active_dim,
             "external_configured": external_configured,

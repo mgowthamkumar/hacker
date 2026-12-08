@@ -1,6 +1,6 @@
 # Slim Render Runtime Requirements (< 512 MiB target)
-# Use ONLY once Hugging Face Inference Providers credits are funded AND
-# AUTOHIRE_EMBEDDING_PROVIDER=hf-inference + HF_EMBEDDING_MODEL=BAAI/bge-small-en-v1.5 + AUTOHIRE_VECTOR_STORE=qdrant are active.
+# Use ONLY after cutover when AUTOHIRE_VECTOR_STORE=qdrant AND an external provider
+# (AUTOHIRE_EMBEDDING_PROVIDER=cloudflare with @cf/baai/bge-small-en-v1.5 OR hf-inference) is active.
 # Production requirements.txt preserves local torch/sentence-transformers/chromadb fallbacks until cutover.
 
 fastapi>=0.115.0

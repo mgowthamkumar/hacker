@@ -17,9 +17,12 @@ from autohire_chroma import _resolve_dir, get_chroma_client, write_json_atomic
 from autohire_embeddings import (
     BGE_BASE_MODEL_NAME,
     BGE_SMALL_MODEL_NAME,
+    CLOUDFLARE_BGE_BASE_MODEL_NAME,
+    CLOUDFLARE_BGE_SMALL_MODEL_NAME,
     embed_bge_documents,
     get_active_bge_dimension,
     get_active_bge_model_name,
+    get_embedding_provider,
 )
 from autohire_qdrant import (
     QDRANT_BGE_COLLECTIONS,
@@ -45,11 +48,14 @@ FORBIDDEN_METADATA_KEYS = {"password", "passwordhash", "passwordsalt", "token", 
 
 _MODEL_ALIASES: Dict[str, str] = {
     BGE_BASE_MODEL_NAME.lower(): BGE_BASE_MODEL_NAME,
+    CLOUDFLARE_BGE_BASE_MODEL_NAME.lower(): BGE_BASE_MODEL_NAME,
     "bge-base": BGE_BASE_MODEL_NAME,
     "bge_base": BGE_BASE_MODEL_NAME,
     BGE_SMALL_MODEL_NAME.lower(): BGE_SMALL_MODEL_NAME,
+    CLOUDFLARE_BGE_SMALL_MODEL_NAME.lower(): BGE_SMALL_MODEL_NAME,
     "bge-small": BGE_SMALL_MODEL_NAME,
     "bge_small": BGE_SMALL_MODEL_NAME,
+    "cf-bge-small": BGE_SMALL_MODEL_NAME,
 }
 
 _BASE_TO_SMALL_MAP: Dict[str, str] = {
@@ -303,14 +309,22 @@ def migrate_chroma_to_qdrant(
     dry_run: bool = False,
     target_model: Optional[str] = None,
     from_catalog: bool = False,
+    provider: Optional[str] = None,
+    allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
     """
     Non-destructively migrate BGE collections from persistent ChromaDB into Qdrant Cloud.
     - When target_model='BAAI/bge-base-en-v1.5': preserves 768-d vectors in *_bge_base_v1.
-    - When target_model='BAAI/bge-small-en-v1.5': targets dedicated 384-d *_bge_small_v1 collections,
-      strips stale 768-d vectors, and re-embeds texts cleanly at 384-d via embed_bge_documents.
+    - When target_model='BAAI/bge-small-en-v1.5' or '@cf/baai/bge-small-en-v1.5': targets dedicated 384-d
+      *_bge_small_v1 collections, strips stale 768-d vectors, and re-embeds cleanly via active provider.
     """
     t0 = time.perf_counter()
+    active_provider = get_embedding_provider()
+    if provider is not None and active_provider != provider.strip().lower():
+        raise ValueError(
+            f"Requested migration provider '{provider}', but active AUTOHIRE_EMBEDDING_PROVIDER is '{active_provider}'. "
+            "Set matching AUTOHIRE_EMBEDDING_PROVIDER explicitly instead of switching silently."
+        )
     canonical_model = normalize_target_model(target_model)
     targets = _target_collections_for_model(canonical_model, collections)
     expected_dim = COLLECTION_SPECS[targets[0]].dimension
@@ -335,7 +349,9 @@ def migrate_chroma_to_qdrant(
         if dry_run:
             summary[cname] = {
                 "source_collection": source_cname,
+                "provider": active_provider,
                 "target_model": canonical_model,
+                "active_embedding_model": get_active_bge_model_name(),
                 "target_dimension": expected_dim,
                 "reembed_required": needs_reembed,
                 "source_count": len(records),
@@ -344,15 +360,30 @@ def migrate_chroma_to_qdrant(
             }
             continue
 
+        active_model = get_active_bge_model_name()
+        active_canonical = _MODEL_ALIASES.get(active_model.lower())
         if any(r.get("embedding") is None for r in pending):
-            active_model = get_active_bge_model_name()
             active_dim = get_active_bge_dimension()
-            if active_model != canonical_model or active_dim != expected_dim:
+            if active_canonical != canonical_model or active_dim != expected_dim:
                 raise ValueError(
                     f"Target migration model is '{canonical_model}' ({expected_dim}-d), but active embedder "
-                    f"is configured as '{active_model}' ({active_dim}-d). Configure matching HF_EMBEDDING_MODEL "
-                    f"or AUTOHIRE_EMBEDDING_MODEL before re-embedding."
+                    f"'{active_provider}' is configured as '{active_model}' ({active_dim}-d). Configure matching model env before re-embedding."
                 )
+
+        if qclient.collection_exists(cname):
+            existing_cnt = int(getattr(qclient.count(collection_name=cname, exact=True), "count", 0) or 0)
+            recorded_provider = col_ckpt.get("provider")
+            if existing_cnt > 0 and not allow_overwrite:
+                if recorded_provider and recorded_provider != active_provider:
+                    raise ValueError(
+                        f"Refused to mix/overwrite existing Qdrant collection '{cname}' ({existing_cnt} points from "
+                        f"provider '{recorded_provider}') using '{active_provider}'. Pass --allow-overwrite to proceed."
+                    )
+                if reset_checkpoint:
+                    raise ValueError(
+                        f"Refused --reset-checkpoint against non-empty Qdrant collection '{cname}' ({existing_cnt} points) "
+                        "without --allow-overwrite."
+                    )
 
         ensure_qdrant_collection(cname, client=qclient)
         inserted = 0
@@ -392,7 +423,9 @@ def migrate_chroma_to_qdrant(
 
             done_ids.update(r["id"] for r in batch)
             col_ckpt["completed_ids"] = sorted(done_ids)
+            col_ckpt["provider"] = active_provider
             col_ckpt["target_model"] = canonical_model
+            col_ckpt["embedding_model"] = active_model
             col_ckpt["last_updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             _save_checkpoint(checkpoint, persist_dir=persist_dir)
 
@@ -401,11 +434,15 @@ def migrate_chroma_to_qdrant(
             total_remote = int(getattr(cnt, "count", 0) or 0)
 
         col_ckpt["completed"] = True
+        col_ckpt["provider"] = active_provider
+        col_ckpt["embedding_model"] = active_model
         _save_checkpoint(checkpoint, persist_dir=persist_dir)
 
         summary[cname] = {
             "source_collection": source_cname,
+            "provider": active_provider,
             "target_model": canonical_model,
+            "embedding_model": active_model,
             "target_dimension": expected_dim,
             "reembedded": needs_reembed,
             "source_count": len(records),
@@ -552,8 +589,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--target-model",
         default=None,
-        choices=[BGE_BASE_MODEL_NAME, BGE_SMALL_MODEL_NAME, "bge-base", "bge-small"],
+        choices=[
+            BGE_BASE_MODEL_NAME,
+            BGE_SMALL_MODEL_NAME,
+            CLOUDFLARE_BGE_SMALL_MODEL_NAME,
+            CLOUDFLARE_BGE_BASE_MODEL_NAME,
+            "bge-base",
+            "bge-small",
+            "cf-bge-small",
+        ],
         help="Target BGE embedding model (defaults to active configured BGE model)",
+    )
+    parser.add_argument(
+        "--provider",
+        default=None,
+        choices=["local", "hf-inference", "cloudflare"],
+        help="Verify active AUTOHIRE_EMBEDDING_PROVIDER matches explicit target provider before re-embedding",
+    )
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Explicit approval required to overwrite or reset non-empty Qdrant collections",
     )
     parser.add_argument(
         "--collection",
@@ -587,6 +643,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dry_run=args.dry_run,
             target_model=canonical_model,
             from_catalog=args.from_catalog,
+            provider=args.provider,
+            allow_overwrite=args.allow_overwrite,
         )
     print(json.dumps(report, indent=2))
     return 0 if report.get("valid", report.get("success", False)) else 1

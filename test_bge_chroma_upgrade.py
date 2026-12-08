@@ -259,8 +259,8 @@ class ChromaDBIsolationAndMigrationTests(unittest.TestCase):
         self.assertEqual(payload["health"]["collections"][COLLECTION_RAG_BGE], 1)
         self.assertEqual(payload["ids"][0], "persist::1")
 
-    def test_railway_volume_data_dir_persists_users_and_chroma_across_restarts(self):
-        vol_dir = self.tmp_dir / "railway_vol"
+    def test_persistent_data_dir_persists_users_and_chroma_across_restarts(self):
+        vol_dir = self.tmp_dir / "persistent_vol"
         chroma_dir = vol_dir / "chroma_db"
         boot1 = (
             "from fastapi.testclient import TestClient\n"

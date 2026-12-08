@@ -85,7 +85,7 @@ async def home():
     return {
         "status": "success",
         "message": "Backend is running successfully!",
-        "platform": "Railway",
+        "platform": os.getenv("AUTOHIRE_PLATFORM", "Render"),
     }
 
 

@@ -549,17 +549,24 @@ def get_chroma_health(persist_dir: Optional[str | Path] = None) -> Dict[str, Any
     """Return non-mutating ChromaDB collection counts and active backend state."""
     path = _resolve_dir(persist_dir)
     state = read_migration_state(path)
-    counts: Dict[str, int] = {}
-    client = get_chroma_client(path)
-    existing_names = {c.name for c in client.list_collections()}
-    for cname in COLLECTION_SPECS:
-        if cname in existing_names:
-            try:
-                counts[cname] = client.get_collection(name=cname).count()
-            except Exception:
-                counts[cname] = -1
-        else:
-            counts[cname] = 0
+    counts: Dict[str, int] = {cname: 0 for cname in COLLECTION_SPECS}
+    try:
+        client = get_chroma_client(path)
+        existing_names = {c.name for c in client.list_collections()}
+        for cname in COLLECTION_SPECS:
+            if cname in existing_names:
+                try:
+                    counts[cname] = client.get_collection(name=cname).count()
+                except Exception:
+                    counts[cname] = -1
+    except ImportError:
+        return {
+            "installed": False,
+            "persist_dir": str(path),
+            "active_backend": get_active_vector_backend(path),
+            "migration_state": state,
+            "collections": counts,
+        }
     return {
         "persist_dir": str(path),
         "active_backend": get_active_vector_backend(path),

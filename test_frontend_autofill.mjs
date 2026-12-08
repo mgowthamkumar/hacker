@@ -549,30 +549,36 @@ test("Vercel serverless mode: parses compressed two-column PDF, DOCX, and persis
     }
 });
 
-test("Railway backend URL wiring in api-config.js, sw.js, Express /health & /api/chat proxy", async () => {
+test("Render backend URL wiring in api-config.js, sw.js, Express /health & /api/chat proxy", async () => {
     const http = require("node:http");
     const root = process.cwd();
     const apiConfig = fs.readFileSync(path.join(root, "api-config.js"), "utf8");
     const swJs = fs.readFileSync(path.join(root, "sw.js"), "utf8");
     const backendPy = fs.readFileSync(path.join(root, "backendreal.py"), "utf8");
-    const railwayUrl = "https://hacker-production-c3c633b9.up.railway.app";
+    const mockRenderUrl = "https://mock-autohire-render.example";
 
-    assert.ok(apiConfig.includes(railwayUrl));
-    assert.match(apiConfig, /AUTOHIRE_RAILWAY_ORIGIN/);
+    assert.ok(!apiConfig.includes("up.railway.app"));
+    assert.match(apiConfig, /AUTOHIRE_RENDER_ORIGIN/);
+    assert.match(apiConfig, /AUTOHIRE_BACKEND_ORIGIN/);
     assert.match(apiConfig, /AUTOHIRE_RAG_CHAT_ORIGIN/);
-    assert.match(apiConfig, /autohire-pwa-v6/);
-    assert.match(swJs, /autohire-pwa-v6/);
-    assert.ok(backendPy.includes(railwayUrl));
+    assert.match(apiConfig, /autohire-pwa-v7/);
+    assert.match(swJs, /autohire-pwa-v7/);
+    assert.ok(!backendPy.includes("up.railway.app"));
+    assert.match(backendPy, /RENDER_BACKEND_URL/);
+    assert.match(backendPy, /resolve_external_backend_url/);
 
     for (const htmlFile of ["sign-in.html", "chatbot.html", "analyzer.html", "dashboard.html", "register.html", "profile.html"]) {
         const html = fs.readFileSync(path.join(root, htmlFile), "utf8");
-        assert.ok(html.includes(railwayUrl), `${htmlFile} should include Railway backend URL`);
+        assert.ok(!html.includes("up.railway.app"), `${htmlFile} should not hardcode Railway backend URL`);
+        assert.match(html, /AUTOHIRE_RENDER_ORIGIN/, `${htmlFile} should wire AUTOHIRE_RENDER_ORIGIN`);
     }
 
     const app = require("./server.js");
     const prevRagPort = process.env.RAG_CHAT_PORT;
     const prevVercel = process.env.VERCEL;
+    const prevRenderUrl = process.env.RENDER_BACKEND_URL;
     delete process.env.VERCEL;
+    process.env.RENDER_BACKEND_URL = mockRenderUrl;
 
     const stubRag = http.createServer((req, res) => {
         if (req.url === "/api/chat" && req.method === "POST") {
@@ -609,7 +615,8 @@ test("Railway backend URL wiring in api-config.js, sw.js, Express /health & /api
         assert.equal(healthRes.status, 200);
         const healthJson = await healthRes.json();
         assert.equal(healthJson.status, "ok");
-        assert.equal(healthJson.railwayBackendUrl, railwayUrl);
+        assert.equal(healthJson.platform, "Render");
+        assert.equal(healthJson.renderBackendUrl, mockRenderUrl);
 
         const chatRes = await fetch(`${baseUrl}/api/chat`, {
             method: "POST",
@@ -626,5 +633,7 @@ test("Railway backend URL wiring in api-config.js, sw.js, Express /health & /api
         if (prevRagPort === undefined) delete process.env.RAG_CHAT_PORT;
         else process.env.RAG_CHAT_PORT = prevRagPort;
         if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+        if (prevRenderUrl === undefined) delete process.env.RENDER_BACKEND_URL;
+        else process.env.RENDER_BACKEND_URL = prevRenderUrl;
     }
 });

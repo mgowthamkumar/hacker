@@ -14,6 +14,8 @@ from autohire_embeddings import (
     BGE_DIMENSION,
     BGE_MODEL_NAME,
     BGE_SMALL_MODEL_NAME,
+    CLOUDFLARE_BGE_BASE_MODEL_NAME,
+    CLOUDFLARE_BGE_SMALL_MODEL_NAME,
     MINILM_DIMENSION,
     MINILM_MODEL_NAME,
     get_active_bge_model_name,
@@ -43,9 +45,9 @@ BGE_SMALL_COLLECTION_KEY_MAP: Dict[str, str] = {
 def get_bge_collection_key_map(model_name: Optional[str] = None) -> Dict[str, str]:
     """Return dedicated collection mapping matching the active BGE model without mixing dimensions."""
     target = (model_name or get_active_bge_model_name()).strip()
-    if target == BGE_SMALL_MODEL_NAME:
+    if target in {BGE_SMALL_MODEL_NAME, CLOUDFLARE_BGE_SMALL_MODEL_NAME}:
         return dict(BGE_SMALL_COLLECTION_KEY_MAP)
-    if target == BGE_BASE_MODEL_NAME:
+    if target in {BGE_BASE_MODEL_NAME, CLOUDFLARE_BGE_BASE_MODEL_NAME}:
         return dict(BGE_COLLECTION_KEY_MAP)
     raise ValueError(
         f"No registered collection set for model '{target}'. "

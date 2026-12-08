@@ -5,7 +5,11 @@
     // Determine the IP or hostname of the server for local WiFi / Mobile network support
     const serverHost = (hostname === "" || hostname === "null") ? "127.0.0.1" : hostname;
 
-    const RAILWAY_BACKEND_URL = "https://hacker-production-c3c633b9.up.railway.app";
+    const configuredRenderOrigin = (
+        (typeof window !== "undefined" && (window.AUTOHIRE_RENDER_ORIGIN || window.AUTOHIRE_BACKEND_ORIGIN)) ||
+        (typeof document !== "undefined" && document.querySelector('meta[name="autohire-backend-url"]')?.getAttribute("content")) ||
+        ""
+    ).trim().replace(/\/+$/, "");
     const isLocalHost =
         window.location.protocol === "file:" ||
         window.location.port === "8800" ||
@@ -32,16 +36,18 @@
         ragChatOrigin = `${protocol}//${serverHost}:8000`;
     } else {
         const fallbackOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "https://hacker-eofcjpx5n-aihack.vercel.app";
+        const renderOrProxyOrigin = configuredRenderOrigin || fallbackOrigin;
         apiOrigin = fallbackOrigin;
-        fastApiOrigin = fallbackOrigin;
-        analyzerOrigin = fallbackOrigin;
-        ragChatOrigin = RAILWAY_BACKEND_URL;
+        fastApiOrigin = renderOrProxyOrigin;
+        analyzerOrigin = renderOrProxyOrigin;
+        ragChatOrigin = renderOrProxyOrigin;
     }
 
     window.AUTOHIRE_API_ORIGIN = apiOrigin;
     window.AUTOHIRE_FASTAPI_ORIGIN = fastApiOrigin;
     window.AUTOHIRE_ANALYZER_ORIGIN = analyzerOrigin;
-    window.AUTOHIRE_RAILWAY_ORIGIN = RAILWAY_BACKEND_URL;
+    window.AUTOHIRE_RENDER_ORIGIN = configuredRenderOrigin;
+    window.AUTOHIRE_BACKEND_ORIGIN = configuredRenderOrigin || apiOrigin;
     window.AUTOHIRE_RAG_CHAT_ORIGIN = ragChatOrigin;
     window.AUTOHIRE_API_URL = `${apiOrigin}/api/auth`;
 
@@ -106,7 +112,7 @@
     if ("caches" in window) {
         caches.keys().then((keys) => {
             keys.forEach((key) => {
-                if (key !== 'autohire-pwa-v6') {
+                if (key !== 'autohire-pwa-v7') {
                     caches.delete(key);
                 }
             });

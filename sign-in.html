@@ -768,7 +768,7 @@
                 "http://127.0.0.1:8800/api/auth",
                 "http://localhost:8800/api/auth",
                 "https://hacker-eofcjpx5n-aihack.vercel.app/api/auth",
-                `${window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app"}/api/auth`
+                window.AUTOHIRE_RENDER_ORIGIN ? `${window.AUTOHIRE_RENDER_ORIGIN}/api/auth` : null
             ].filter((val, idx, arr) => val && arr.indexOf(val) === idx);
         }
 

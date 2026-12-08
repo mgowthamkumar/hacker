@@ -772,7 +772,7 @@
       origins.push("http://127.0.0.1:5503");
       origins.push("http://127.0.0.1:5501");
       origins.push("http://127.0.0.1:5000");
-      origins.push(window.AUTOHIRE_RAILWAY_ORIGIN || "https://hacker-production-c3c633b9.up.railway.app");
+      if (window.AUTOHIRE_RENDER_ORIGIN) origins.push(window.AUTOHIRE_RENDER_ORIGIN);
       return Array.from(new Set(origins));
     }
 

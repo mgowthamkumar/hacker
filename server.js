@@ -122,7 +122,9 @@ function startAnalyzerBackend() {
 
 const jobsHost = process.env.JOBS_BACKEND_HOST || "127.0.0.1";
 const jobsBackendPort = process.env.JOBS_BACKEND_PORT || "5501";
-const RAILWAY_BACKEND_URL = (process.env.RAILWAY_BACKEND_URL || "https://hacker-production-c3c633b9.up.railway.app").replace(/\/+$/, "");
+function getRenderBackendUrl() {
+    return (process.env.RENDER_BACKEND_URL || process.env.EXTERNAL_BACKEND_URL || process.env.BACKEND_URL || "").trim().replace(/\/+$/, "");
+}
 
 function getLocalPythonPorts(preferredPort) {
     const candidates = [preferredPort, jobsBackendPort].map(p => String(p || "").trim()).filter(Boolean);
@@ -176,7 +178,8 @@ app.use(express.static(__dirname));
 app.get(["/health", "/api/health"], (req, res) => {
     res.json({
         status: "ok",
-        railwayBackendUrl: RAILWAY_BACKEND_URL
+        platform: "Render",
+        renderBackendUrl: getRenderBackendUrl() || null
     });
 });
 
@@ -629,15 +632,17 @@ app.get("/api/jobs", async (req, res) => {
     }
 });
 
-// Proxy RAG Chat Requests (/api/chat -> Local Python Backend or Railway FastAPI Backend)
+// Proxy RAG Chat Requests (/api/chat -> Local Python Backend or Render FastAPI Backend)
 app.post("/api/chat", express.json(), async (req, res) => {
     const payload = req.body || {};
+    const renderBackendUrl = getRenderBackendUrl();
+    const remoteTargets = renderBackendUrl ? [`${renderBackendUrl}/api/chat`] : [];
     const targets = isVercelRuntime()
-        ? [`${RAILWAY_BACKEND_URL}/api/chat`]
+        ? remoteTargets
         : Array.from(new Set([
             `http://127.0.0.1:${process.env.RAG_CHAT_PORT || "8000"}/api/chat`,
             `http://127.0.0.1:${jobsBackendPort}/api/chat`,
-            `${RAILWAY_BACKEND_URL}/api/chat`
+            ...remoteTargets
         ]));
 
     for (const targetUrl of targets) {

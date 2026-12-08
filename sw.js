@@ -1,5 +1,5 @@
 // AutoHire Service Worker: Offline Cache Engine & Web Push Notifications
-const CACHE_NAME = 'autohire-pwa-v6';
+const CACHE_NAME = 'autohire-pwa-v7';
 const STATIC_ASSETS = [
   '/',
   'index.html',

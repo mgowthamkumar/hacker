@@ -1,0 +1,89 @@
+services:
+  - type: web
+    name: autohire-ai-backend
+    runtime: python
+    # Free tier has 512 MB RAM and spins down on idle; upgrade to starter for always-on with 512 MB RAM.
+    plan: free
+    buildCommand: pip install -r requirements-render-slim.txt
+    startCommand: uvicorn backendreal:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: HOST
+        value: "0.0.0.0"
+      - key: AUTOHIRE_PLATFORM
+        value: Render
+      - key: AUTOHIRE_PRELOAD_MODEL
+        value: "false"
+      - key: AUTOHIRE_VECTOR_BACKEND
+        value: bge
+      - key: AUTOHIRE_VECTOR_STORE
+        value: qdrant
+      - key: AUTOHIRE_EMBEDDING_PROVIDER
+        # Use hf-inference or switch to cloudflare once CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN are set
+        value: hf-inference
+      - key: AUTOHIRE_EMBEDDING_MODEL
+        value: BAAI/bge-small-en-v1.5
+      - key: HF_EMBEDDING_MODEL
+        value: BAAI/bge-small-en-v1.5
+      - key: HF_PROVIDER
+        value: hf-inference
+      - key: CLOUDFLARE_EMBEDDING_MODEL
+        value: "@cf/baai/bge-small-en-v1.5"
+      - key: CLOUDFLARE_EMBEDDING_POOLING
+        value: cls
+      - key: AUTOHIRE_EMBED_BATCH_SIZE
+        value: "8"
+      - key: AUTOHIRE_RAG_TOP_K
+        value: "5"
+      - key: AUTOHIRE_RAG_MIN_SIMILARITY
+        value: "0.50"
+      - key: AUTOHIRE_JOB_MIN_SIMILARITY
+        value: "0.48"
+      - key: AUTOHIRE_ENABLE_SPACY
+        value: "false"
+      - key: AUTOHIRE_DB_BACKEND
+        value: auto
+      - key: AUTOHIRE_DB_POOL_SIZE
+        value: "3"
+      - key: AUTOHIRE_DB_MAX_OVERFLOW
+        value: "2"
+      - key: AUTOHIRE_REDIS_ENABLED
+        value: auto
+      - key: AUTOHIRE_CACHE_ENABLED
+        value: "true"
+      - key: AUTOHIRE_RATE_LIMIT_ENABLED
+        value: "true"
+      - key: AUTOHIRE_REDIS_CONNECT_TIMEOUT
+        value: "2.0"
+      - key: AUTOHIRE_REDIS_SOCKET_TIMEOUT
+        value: "2.0"
+      - key: AUTOHIRE_REDIS_MAX_CONNECTIONS
+        value: "10"
+      - key: FRONTEND_URL
+        value: https://hacker-eofcjpx5n-aihack.vercel.app
+      # Sensitive / environment-specific secrets (enter in Render Dashboard -> Environment)
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: AUTOHIRE_DIAGNOSTICS_TOKEN
+        sync: false

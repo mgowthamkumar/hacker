@@ -64,7 +64,7 @@ async def home():
     return {
         "status": "success",
         "message": "Backend is running successfully!",
-        "platform": "Railway"
+        "platform": os.getenv("AUTOHIRE_PLATFORM", "Render")
     }
 
 
@@ -366,4 +366,12 @@ async def query_rag_system(request: RAGQueryRequest):
 # STEP 6: Execution Entry Point
 # ---------------------------------------------------------
 if __name__ == "__main__":
-    uvicorn.run("app:app", host="127.0.0.1", port=int(os.getenv("PORT", "5502")), root_path="/", reload=True)
+    bind_host = os.getenv("HOST") or ("0.0.0.0" if (os.getenv("RENDER") or os.getenv("PORT")) else "127.0.0.1")
+    is_render = bool(os.getenv("RENDER"))
+    uvicorn.run(
+        "app:app",
+        host=bind_host,
+        port=int(os.getenv("PORT", "5502")),
+        root_path="/",
+        reload=not is_render,
+    )
